@@ -35,7 +35,7 @@ on:
 
 jobs:
   desktop:
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.runs_on || matrix.os }}
     permissions:
       contents: read
     strategy:
@@ -45,6 +45,7 @@ jobs:
           - os: ubuntu-latest
             platform: linux
             artifact_name: tauri-linux
+            runs_on: craci
           - os: windows-latest
             platform: windows
             artifact_name: tauri-windows
@@ -108,7 +109,7 @@ jobs:
           if-no-files-found: error
 
   android:
-    runs-on: ubuntu-latest
+    runs-on: craci
     permissions:
       contents: read
     env:
@@ -226,7 +227,7 @@ jobs:
           if-no-files-found: error
 
   docker-images:
-    runs-on: ubuntu-latest
+    runs-on: craci
     permissions:
       contents: read
     steps:
