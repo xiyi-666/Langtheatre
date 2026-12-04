@@ -2,8 +2,10 @@ FROM node:20-alpine AS build
 WORKDIR /app
 ARG VITE_API_URL=/graphql
 ARG VITE_SENTRY_DSN=""
+ARG VITE_APP_EDITION=""
 ENV VITE_API_URL=${VITE_API_URL}
 ENV VITE_SENTRY_DSN=${VITE_SENTRY_DSN}
+ENV VITE_APP_EDITION=${VITE_APP_EDITION}
 COPY package.json package-lock.json ./
 COPY apps/client/package.json apps/client/package.json
 RUN npm ci --workspace apps/client

@@ -2,14 +2,18 @@ package service
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
+	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -17,6 +21,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/google/uuid"
+	"github.com/linguaquest/server/internal/ai"
+	"github.com/linguaquest/server/internal/analytics"
 	"github.com/linguaquest/server/internal/auth"
 	"github.com/linguaquest/server/internal/contentquality"
 	"github.com/linguaquest/server/internal/domain"
@@ -25,15 +31,21 @@ import (
 )
 
 type Store interface {
-	CreateUser(email string, passwordHash string) (domain.User, error)
-	GetUserByEmail(email string) (domain.User, error)
+	CreateUser(username string, email string, passwordHash string, emailVerified bool) (domain.User, error)
+	ListUsersByEmail(email string) ([]domain.User, error)
+	GetUserByUsername(username string) (domain.User, error)
 	GetUserByID(id string) (domain.User, error)
+	UpdateUserPassword(userID string, passwordHash string) error
+	SetUserEmailVerified(userID string, verified bool) error
+	CreateAuthToken(userID string, purpose string, tokenHash string, expiresAt time.Time) error
+	ConsumeAuthToken(tokenHash string, purpose string, now time.Time) (string, error)
 	UpdateUserProfile(userID string, nickname string, avatarURL string, bio string) (domain.User, error)
 	GetModelConfig() (domain.ModelConfig, error)
 	SaveModelConfig(config domain.ModelConfig) (domain.ModelConfig, error)
 	GetTTSConfig() (domain.TTSConfig, error)
 	SaveTTSConfig(config domain.TTSConfig) (domain.TTSConfig, error)
-	ListOAuthAccounts(provider string) ([]domain.OAuthAccount, error)
+	GetASRConfig() (domain.ASRConfig, error)
+	SaveASRConfig(config domain.ASRConfig) (domain.ASRConfig, error)
 	SaveTheater(theater domain.Theater) (domain.Theater, error)
 	GetTheater(id string) (domain.Theater, error)
 	GetTheaterByShareCode(shareCode string) (domain.Theater, error)
@@ -46,11 +58,32 @@ type Store interface {
 	SaveReadingPracticeRecord(userID string, materialID string, score int, answers []string, xpEarned int) error
 	ListCourses(language string) ([]domain.Course, error)
 	SaveReadingMaterial(material domain.ReadingMaterial) (domain.ReadingMaterial, error)
+	UpdateReadingMaterialExisting(material domain.ReadingMaterial) (domain.ReadingMaterial, error)
 	GetReadingMaterial(id string, userID string) (domain.ReadingMaterial, error)
 	ListReadingMaterialsByUser(userID string, exam string) ([]domain.ReadingMaterial, error)
+	DeleteReadingMaterial(userID string, materialID string) error
+	SaveVoiceProfile(profile domain.VoiceProfile) (domain.VoiceProfile, error)
+	ListVoiceProfiles(userID string) ([]domain.VoiceProfile, error)
+	DeleteVoiceProfile(userID string, profileID string) error
 	CreateRoleplaySession(session domain.RoleplaySession) (domain.RoleplaySession, error)
 	GetRoleplaySession(sessionID string, userID string) (domain.RoleplaySession, error)
 	UpdateRoleplaySession(session domain.RoleplaySession) (domain.RoleplaySession, error)
+	SaveWritingSession(session domain.WritingSession) (domain.WritingSession, error)
+	UpdateWritingSessionExisting(session domain.WritingSession) (domain.WritingSession, error)
+	GetWritingSession(sessionID string, userID string) (domain.WritingSession, error)
+	ListWritingSessions(userID string) ([]domain.WritingSession, error)
+	DeleteWritingSession(userID string, sessionID string) error
+	SaveMockExam(exam domain.MockExam) (domain.MockExam, error)
+	GetMockExam(examID string, userID string) (domain.MockExam, error)
+	ListMockExams(userID string) ([]domain.MockExam, error)
+	UpdateMockExam(exam domain.MockExam) (domain.MockExam, error)
+	DeleteMockExam(examID string, userID string) error
+	CreateSpeakingSession(session domain.SpeakingSession) (domain.SpeakingSession, error)
+	GetSpeakingSession(sessionID string, userID string) (domain.SpeakingSession, error)
+	LatestSpeakingSession(userID string) (*domain.SpeakingSession, error)
+	UpdateSpeakingSession(session domain.SpeakingSession) (domain.SpeakingSession, error)
+	GetDemoAssignment(userID string) (string, error)
+	SaveDemoAssignment(userID string, difficulty string) error
 }
 
 type SessionStore interface {
@@ -60,6 +93,10 @@ type SessionStore interface {
 
 type TheaterGenerator interface {
 	Generate(ctx context.Context, language string, topic string, difficulty float64, mode string) ([]domain.Dialogue, []domain.QuizQuestion, error)
+}
+
+type ReadingGenerator interface {
+	GenerateReading(ctx context.Context, request domain.ReadingGenerationRequest) ([]domain.Dialogue, []domain.QuizQuestion, error)
 }
 
 type ReadingAnalyzer interface {
@@ -76,26 +113,82 @@ type TTSConfigManager interface {
 	UpdateTTSConfig(config domain.TTSConfig)
 }
 
+type ASRConfigManager interface {
+	GetASRConfig() domain.ASRConfig
+	UpdateASRConfig(config domain.ASRConfig)
+}
+
 type SpeechSynthesizer interface {
 	Synthesize(ctx context.Context, text string, language string, voice string) (string, error)
 }
 
+type ContextualSpeechSynthesizer interface {
+	SynthesizeWithContext(ctx context.Context, text string, language string, voice string, dialogueContext string) (string, error)
+}
+
+type SpeechRecognizer interface {
+	Transcribe(ctx context.Context, audioDataURL string, language string) (domain.TranscriptResult, error)
+}
+
+type VoiceDesigner interface {
+	DesignVoice(ctx context.Context, prompt string, language string) (string, error)
+}
+
+type AuthMailer interface {
+	SendEmailVerification(ctx context.Context, to string, username string, verifyURL string) error
+	SendPasswordReset(ctx context.Context, to string, username string, resetURL string) error
+	SendUsernameRecovery(ctx context.Context, to string, usernames []string) error
+}
+
+type Options struct {
+	Mailer                   AuthMailer
+	PublicAppURL             string
+	MediaDir                 string
+	TTSMaxConcurrency        int
+	RequireEmailVerification bool
+	TaskConcurrency          int
+	TaskTimeout              time.Duration
+	Recognizer               SpeechRecognizer
+	Billing                  BillingOptions
+	UsageProtection          UsageProtectionOptions
+	Analytics                *analytics.Reporter
+}
+
+// ServiceOptions is kept as a compatibility alias for callers that configured
+// media and TTS behavior before the broader Options type was introduced.
+type ServiceOptions = Options
+
 type Service struct {
-	store            Store
-	session          SessionStore
-	generator        TheaterGenerator
-	modelConfig      ModelConfigManager
-	tts              SpeechSynthesizer
-	ttsConfig        TTSConfigManager
-	jwtSecret        string
-	tokenExpiry      time.Duration
-	readingMu        sync.RWMutex
-	readingMaterials map[string]domain.ReadingMaterial
-	readingAudioJobs map[string]bool
-	readingAudioKick map[string]time.Time
-	readingListKick  map[string]time.Time
-	mediaDir         string
-	ttsSem           chan struct{}
+	store                    Store
+	session                  SessionStore
+	generator                TheaterGenerator
+	modelConfig              ModelConfigManager
+	tts                      SpeechSynthesizer
+	ttsConfig                TTSConfigManager
+	asr                      SpeechRecognizer
+	asrConfig                ASRConfigManager
+	jwtSecret                string
+	tokenExpiry              time.Duration
+	mailer                   AuthMailer
+	publicAppURL             string
+	requireEmailVerification bool
+	tasks                    *taskQueue
+	mockMu                   sync.Mutex
+	readingMu                sync.RWMutex
+	readingMaterials         map[string]domain.ReadingMaterial
+	readingAudioJobs         map[string]bool
+	readingAudioKick         map[string]time.Time
+	readingListKick          map[string]time.Time
+	mediaDir                 string
+	ttsSlots                 chan struct{}
+	billing                  *billingService
+	usageGuard               *aiRequestGuard
+	analytics                *analytics.Reporter
+	miniProgramEdition       bool
+	demoMu                   sync.Mutex
+	authMu                   sync.Mutex
+	loginFailures            map[string]loginFailureState
+	emailCooldowns           map[string]time.Time
 }
 
 const (
@@ -103,23 +196,32 @@ const (
 	readingAudioRetryCooldown  = 15 * time.Minute
 	readingListRetryCooldown   = 2 * time.Minute
 	defaultTTSMaxConcurrency   = 2
+	maxLoginFailures           = 5
+	loginLockDuration          = time.Minute
+	authEmailCooldown          = time.Minute
+	maxAuthStateEntries        = 10000
+	demoAccountUsername        = "lingua_demo_0903"
 )
+
+type loginFailureState struct {
+	Count       int
+	LockedUntil time.Time
+}
 
 type roleplayEngine interface {
 	RoleplayTurn(ctx context.Context, theater domain.Theater, userRole string, transcript []domain.Dialogue, userReply string) (domain.RoleplayTurnEval, error)
 	RoleplaySummary(ctx context.Context, theater domain.Theater, transcript []domain.Dialogue, currentScore int) (string, error)
 }
 
+type speakingEngine interface {
+	EvaluateSpeaking(ctx context.Context, prompts []domain.SpeakingPrompt, turns []domain.SpeakingTurn) (domain.SpeakingEvaluation, error)
+}
+
 func New(store Store, session SessionStore, generator TheaterGenerator, tts SpeechSynthesizer, jwtSecret string) *Service {
-	return NewWithOptions(store, session, generator, tts, jwtSecret, ServiceOptions{})
+	return NewWithOptions(store, session, generator, tts, jwtSecret, Options{})
 }
 
-type ServiceOptions struct {
-	MediaDir          string
-	TTSMaxConcurrency int
-}
-
-func NewWithOptions(store Store, session SessionStore, generator TheaterGenerator, tts SpeechSynthesizer, jwtSecret string, options ServiceOptions) *Service {
+func NewWithOptions(store Store, session SessionStore, generator TheaterGenerator, tts SpeechSynthesizer, jwtSecret string, options Options) *Service {
 	var modelConfigManager ModelConfigManager
 	if manager, ok := any(generator).(ModelConfigManager); ok {
 		modelConfigManager = manager
@@ -127,6 +229,14 @@ func NewWithOptions(store Store, session SessionStore, generator TheaterGenerato
 	var ttsConfigManager TTSConfigManager
 	if manager, ok := any(tts).(TTSConfigManager); ok {
 		ttsConfigManager = manager
+	}
+	var asrConfigManager ASRConfigManager
+	if manager, ok := any(options.Recognizer).(ASRConfigManager); ok {
+		asrConfigManager = manager
+	}
+	publicURL := strings.TrimRight(strings.TrimSpace(options.PublicAppURL), "/")
+	if publicURL == "" {
+		publicURL = "http://localhost:5174"
 	}
 	mediaDir := strings.TrimSpace(options.MediaDir)
 	if mediaDir == "" {
@@ -136,67 +246,747 @@ func NewWithOptions(store Store, session SessionStore, generator TheaterGenerato
 	if ttsMaxConcurrency <= 0 {
 		ttsMaxConcurrency = defaultTTSMaxConcurrency
 	}
-	return &Service{
-		store:            store,
-		session:          session,
-		generator:        generator,
-		modelConfig:      modelConfigManager,
-		tts:              tts,
-		ttsConfig:        ttsConfigManager,
-		jwtSecret:        jwtSecret,
-		tokenExpiry:      2 * time.Hour,
-		readingMaterials: map[string]domain.ReadingMaterial{},
-		readingAudioJobs: map[string]bool{},
-		readingAudioKick: map[string]time.Time{},
-		readingListKick:  map[string]time.Time{},
-		mediaDir:         mediaDir,
-		ttsSem:           make(chan struct{}, ttsMaxConcurrency),
+	service := &Service{
+		store:                    store,
+		session:                  session,
+		generator:                generator,
+		modelConfig:              modelConfigManager,
+		tts:                      tts,
+		ttsConfig:                ttsConfigManager,
+		asr:                      options.Recognizer,
+		asrConfig:                asrConfigManager,
+		jwtSecret:                jwtSecret,
+		tokenExpiry:              2 * time.Hour,
+		mailer:                   options.Mailer,
+		publicAppURL:             publicURL,
+		requireEmailVerification: options.RequireEmailVerification,
+		tasks:                    newTaskQueue(options.TaskConcurrency, options.TaskTimeout),
+		readingMaterials:         map[string]domain.ReadingMaterial{},
+		readingAudioJobs:         map[string]bool{},
+		readingAudioKick:         map[string]time.Time{},
+		readingListKick:          map[string]time.Time{},
+		mediaDir:                 mediaDir,
+		ttsSlots:                 make(chan struct{}, ttsMaxConcurrency),
+		usageGuard:               newAIRequestGuard(options.UsageProtection),
+		analytics:                options.Analytics,
+		miniProgramEdition:       options.Billing.MiniProgramEdition,
+		loginFailures:            map[string]loginFailureState{},
+		emailCooldowns:           map[string]time.Time{},
+	}
+	if billingStore, ok := store.(BillingStore); ok && !options.Billing.OpenSourceEdition {
+		service.billing = newBillingService(billingStore, options.Billing, publicURL)
+	}
+	return service
+}
+
+func (s *Service) synthesizeWithTTSLimit(ctx context.Context, text string, language string, voice string) (string, error) {
+	return s.synthesizeWithTTSContextLimit(ctx, text, language, voice, "")
+}
+
+func (s *Service) synthesizeWithTTSContextLimit(ctx context.Context, text string, language string, voice string, dialogueContext string) (string, error) {
+	if s.tts == nil {
+		return "", errors.New("tts is not configured")
+	}
+	select {
+	case s.ttsSlots <- struct{}{}:
+		defer func() { <-s.ttsSlots }()
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+	if contextual, ok := s.tts.(ContextualSpeechSynthesizer); ok {
+		return contextual.SynthesizeWithContext(ctx, text, language, voice, dialogueContext)
+	}
+	return s.tts.Synthesize(ctx, text, language, voice)
+}
+
+func (s *Service) trackFeature(name string) {
+	if s != nil && s.analytics != nil {
+		s.analytics.RecordProductMetric(analytics.MetricCategoryFeature, name)
 	}
 }
 
-func (s *Service) Register(email string, password string) (string, error) {
-	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
-	if err != nil {
-		return "", err
-	}
-	user, err := s.store.CreateUser(email, string(hash))
-	if err != nil {
-		return "", err
-	}
-	accessToken, err := auth.CreateAccessToken(s.jwtSecret, user.ID, user.Email)
-	if err == nil && s.session != nil {
-		_ = s.session.SetRefreshToken(context.Background(), user.ID, accessToken)
-	}
-	return accessToken, err
+// UserServiceConfigurationEnabled reports whether the current product allows
+// authenticated users to change the server-side model and speech providers.
+func (s *Service) UserServiceConfigurationEnabled() bool {
+	return s != nil && !s.miniProgramEdition
 }
 
-func (s *Service) Login(email string, password string) (string, error) {
-	user, err := s.store.GetUserByEmail(email)
-	if err != nil {
-		return "", err
+var usernamePattern = regexp.MustCompile(`^[\p{L}\p{N}_-]{3,24}$`)
+
+var errInvalidCredentials = errors.New("invalid credentials")
+
+func maskEmail(value string) string {
+	email := strings.ToLower(strings.TrimSpace(value))
+	parts := strings.SplitN(email, "@", 2)
+	if len(parts) != 2 || parts[0] == "" {
+		return "***"
 	}
-	if err = bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(password)); err != nil {
-		return "", errors.New("invalid credentials")
+	local := parts[0]
+	if len([]rune(local)) == 1 {
+		return string([]rune(local)[0]) + "***@" + parts[1]
 	}
-	accessToken, err := auth.CreateAccessToken(s.jwtSecret, user.ID, user.Email)
-	if err == nil && s.session != nil {
-		_ = s.session.SetRefreshToken(context.Background(), user.ID, accessToken)
-	}
-	return accessToken, err
+	return string([]rune(local)[0]) + "***@" + parts[1]
 }
 
-func (s *Service) Refresh(accessToken string) (string, error) {
-	claims, err := auth.ParseAccessToken(s.jwtSecret, accessToken)
-	if err != nil {
-		return "", err
+func maskIdentifier(value string) string {
+	value = strings.TrimSpace(value)
+	if strings.Contains(value, "@") {
+		return maskEmail(value)
 	}
-	if s.session != nil {
-		stored, getErr := s.session.GetRefreshToken(context.Background(), claims.UserID)
-		if getErr != nil || stored == "" || stored != accessToken {
-			return "", errors.New("refresh token invalid")
+	runes := []rune(value)
+	if len(runes) == 0 {
+		return "***"
+	}
+	return string(runes[0]) + "***"
+}
+
+func loginFailureKey(identifier string, userID string) string {
+	identifier = strings.ToLower(strings.TrimSpace(identifier))
+	userID = strings.TrimSpace(userID)
+	if userID != "" {
+		return identifier + ":" + userID
+	}
+	return identifier
+}
+
+func loginLockedError(retryAfter time.Duration) error {
+	seconds := int(retryAfter / time.Second)
+	if retryAfter%time.Second != 0 {
+		seconds++
+	}
+	if seconds < 1 {
+		seconds = 1
+	}
+	return fmt.Errorf("登录尝试次数过多，请在 %d 秒后再试。", seconds)
+}
+
+func emailRateLimitedError(retryAfter time.Duration) error {
+	seconds := int(retryAfter / time.Second)
+	if retryAfter%time.Second != 0 {
+		seconds++
+	}
+	if seconds < 1 {
+		seconds = 1
+	}
+	return fmt.Errorf("邮件发送过于频繁，请在 %d 秒后再试。", seconds)
+}
+
+func localizeAuthStoreError(err error) error {
+	if err == nil {
+		return nil
+	}
+	message := strings.ToLower(strings.TrimSpace(err.Error()))
+	switch {
+	case strings.Contains(message, "username already exists"):
+		return errors.New("用户名已存在，请换一个用户名。")
+	case strings.Contains(message, "duplicate key") && strings.Contains(message, "username"):
+		return errors.New("用户名已存在，请换一个用户名。")
+	case strings.Contains(message, "unique constraint failed") && strings.Contains(message, "username"):
+		return errors.New("用户名已存在，请换一个用户名。")
+	case strings.Contains(message, "email account limit reached"):
+		return errors.New("该邮箱最多注册 3 个账号，已达到上限。")
+	case strings.Contains(message, "duplicate key") && strings.Contains(message, "email"):
+		return errors.New("该邮箱已注册，请使用其他邮箱。")
+	case strings.Contains(message, "unique constraint failed") && strings.Contains(message, "email"):
+		return errors.New("该邮箱已注册，请使用其他邮箱。")
+	case strings.Contains(message, "user not found"):
+		return errors.New("用户名或邮箱不存在，请检查后重试。")
+	case strings.Contains(message, "token not found"), strings.Contains(message, "token expired"):
+		return errors.New("验证链接无效或已过期。")
+	case strings.Contains(message, "invalid credentials"):
+		return errInvalidCredentials
+	case strings.ContainsAny(err.Error(), "一二三四五六七八九十百千万邮箱账号密码用户"):
+		return err
+	default:
+		return errors.New("服务暂时无法处理请求，请稍后重试。")
+	}
+}
+
+func (s *Service) loginLockRemaining(key string) (time.Duration, bool) {
+	if s == nil {
+		return 0, false
+	}
+	now := time.Now()
+	s.authMu.Lock()
+	defer s.authMu.Unlock()
+	state, ok := s.loginFailures[key]
+	if !ok {
+		return 0, false
+	}
+	if state.LockedUntil.After(now) {
+		return time.Until(state.LockedUntil), true
+	}
+	if !state.LockedUntil.IsZero() {
+		delete(s.loginFailures, key)
+	}
+	return 0, false
+}
+
+func (s *Service) clearLoginFailures(key string) {
+	if s == nil {
+		return
+	}
+	s.authMu.Lock()
+	delete(s.loginFailures, key)
+	s.authMu.Unlock()
+}
+
+func (s *Service) recordLoginFailure(key string, identifier string, userID string) error {
+	if s == nil {
+		return errInvalidCredentials
+	}
+	now := time.Now()
+	s.authMu.Lock()
+	s.pruneAuthStateLocked(now)
+	state := s.loginFailures[key]
+	if state.LockedUntil.After(now) {
+		retryAfter := time.Until(state.LockedUntil)
+		s.authMu.Unlock()
+		return loginLockedError(retryAfter)
+	}
+	state.Count++
+	if state.Count >= maxLoginFailures {
+		state.LockedUntil = now.Add(loginLockDuration)
+	}
+	s.loginFailures[key] = state
+	count := state.Count
+	retryAfter := time.Until(state.LockedUntil)
+	s.authMu.Unlock()
+
+	if count >= maxLoginFailures {
+		log.Printf("auth event=login_locked identifier=%s user_id=%s duration=%s", maskIdentifier(identifier), strings.TrimSpace(userID), loginLockDuration)
+		return loginLockedError(retryAfter)
+	}
+	remaining := maxLoginFailures - count
+	log.Printf("auth event=login_failed reason=invalid_credentials identifier=%s user_id=%s attempts=%d remaining=%d", maskIdentifier(identifier), strings.TrimSpace(userID), count, remaining)
+	return fmt.Errorf("用户名或密码错误，还可尝试 %d 次。", remaining)
+}
+
+func (s *Service) reserveEmailCooldown(purpose string, email string) (time.Duration, bool) {
+	if s == nil {
+		return 0, true
+	}
+	key := strings.ToLower(strings.TrimSpace(purpose)) + ":" + strings.ToLower(strings.TrimSpace(email))
+	now := time.Now()
+	s.authMu.Lock()
+	defer s.authMu.Unlock()
+	s.pruneAuthStateLocked(now)
+	if deadline, ok := s.emailCooldowns[key]; ok {
+		if deadline.After(now) {
+			return time.Until(deadline), false
+		}
+		delete(s.emailCooldowns, key)
+	}
+	s.emailCooldowns[key] = now.Add(authEmailCooldown)
+	return 0, true
+}
+
+func (s *Service) pruneAuthStateLocked(now time.Time) {
+	for key, state := range s.loginFailures {
+		if !state.LockedUntil.IsZero() && !state.LockedUntil.After(now) {
+			delete(s.loginFailures, key)
 		}
 	}
-	return auth.CreateAccessToken(s.jwtSecret, claims.UserID, claims.Email)
+	for key, deadline := range s.emailCooldowns {
+		if !deadline.After(now) {
+			delete(s.emailCooldowns, key)
+		}
+	}
+	for len(s.loginFailures) > maxAuthStateEntries {
+		for key := range s.loginFailures {
+			delete(s.loginFailures, key)
+			break
+		}
+	}
+	for len(s.emailCooldowns) > maxAuthStateEntries {
+		for key := range s.emailCooldowns {
+			delete(s.emailCooldowns, key)
+			break
+		}
+	}
+}
+
+func (s *Service) releaseEmailCooldown(purpose string, email string) {
+	if s == nil {
+		return
+	}
+	key := strings.ToLower(strings.TrimSpace(purpose)) + ":" + strings.ToLower(strings.TrimSpace(email))
+	s.authMu.Lock()
+	delete(s.emailCooldowns, key)
+	s.authMu.Unlock()
+}
+
+func validatePassword(password string) error {
+	length := len([]rune(password))
+	if length < 8 || length > 15 {
+		return errors.New("密码须为 8–15 位，并同时包含大写字母、小写字母和数字。")
+	}
+	var upper, lower, digit bool
+	for _, char := range password {
+		switch {
+		case char >= 'A' && char <= 'Z':
+			upper = true
+		case char >= 'a' && char <= 'z':
+			lower = true
+		case char >= '0' && char <= '9':
+			digit = true
+		}
+	}
+	if !upper || !lower || !digit {
+		return errors.New("密码须为 8–15 位，并同时包含大写字母、小写字母和数字。")
+	}
+	return nil
+}
+
+func normalizeUsername(username string) (string, error) {
+	username = strings.TrimSpace(username)
+	if !usernamePattern.MatchString(username) {
+		return "", errors.New("用户名须为 3–24 位，只能包含字母、数字、下划线或短横线。")
+	}
+	return username, nil
+}
+
+func normalizeEmail(email string) (string, error) {
+	email = strings.ToLower(strings.TrimSpace(email))
+	if !strings.Contains(email, "@") || strings.HasPrefix(email, "@") || strings.HasSuffix(email, "@") {
+		return "", errors.New("邮箱格式不正确，请检查后重试。")
+	}
+	return email, nil
+}
+
+func (s *Service) Register(username string, email string, password string) (domain.AuthResult, error) {
+	var err error
+	if username, err = normalizeUsername(username); err != nil {
+		log.Printf("auth event=register_validation_failed field=username reason=%v", err)
+		return domain.AuthResult{}, err
+	}
+	if email, err = normalizeEmail(email); err != nil {
+		log.Printf("auth event=register_validation_failed field=email reason=%v", err)
+		return domain.AuthResult{}, err
+	}
+	if err = validatePassword(password); err != nil {
+		log.Printf("auth event=register_validation_failed field=password email=%s reason=%v", maskEmail(email), err)
+		return domain.AuthResult{}, err
+	}
+	log.Printf("auth event=register_start username=%s email=%s", username, maskEmail(email))
+	if s.requireEmailVerification && s.mailer == nil {
+		log.Printf("auth event=register_failed username=%s email=%s reason=smtp_not_configured", username, maskEmail(email))
+		return domain.AuthResult{}, errors.New("邮箱验证暂不可用：未配置 SMTP。")
+	}
+	emailCooldownReserved := false
+	if s.requireEmailVerification {
+		if retryAfter, ok := s.reserveEmailCooldown("verify_email", email); !ok {
+			log.Printf("auth event=email_rate_limited purpose=verify_email email=%s retry_after=%s", maskEmail(email), retryAfter.Round(time.Second))
+			return domain.AuthResult{}, emailRateLimitedError(retryAfter)
+		}
+		emailCooldownReserved = true
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	if err != nil {
+		if emailCooldownReserved {
+			s.releaseEmailCooldown("verify_email", email)
+		}
+		return domain.AuthResult{}, err
+	}
+	user, err := s.store.CreateUser(username, email, string(hash), !s.requireEmailVerification)
+	if err != nil {
+		if emailCooldownReserved {
+			s.releaseEmailCooldown("verify_email", email)
+		}
+		log.Printf("auth event=register_failed username=%s email=%s reason=%v", username, maskEmail(email), err)
+		return domain.AuthResult{}, localizeAuthStoreError(err)
+	}
+	log.Printf("auth event=register_user_created user_id=%s username=%s email=%s", user.ID, username, maskEmail(email))
+	result := domain.AuthResult{UserID: user.ID, EmailVerificationRequired: s.requireEmailVerification, OnboardingRequired: true}
+	if s.requireEmailVerification {
+		sent, sendErr := s.sendVerificationWithCooldown(user, emailCooldownReserved)
+		result.EmailSent = sent
+		if sendErr != nil {
+			result.Message = "账号已创建，但验证邮件发送失败。"
+			log.Printf("auth event=register_email_failed user_id=%s email=%s err=%v", user.ID, maskEmail(user.Email), sendErr)
+		} else {
+			result.Message = "验证邮件已发送。"
+		}
+		return result, nil
+	}
+	authResult, err := s.issueAuthResult(user)
+	if err != nil {
+		return domain.AuthResult{}, err
+	}
+	result.AccessToken = authResult.AccessToken
+	result.RefreshToken = authResult.RefreshToken
+	return result, nil
+}
+
+func (s *Service) LoginCandidates(identifier string) ([]domain.LoginCandidate, error) {
+	users, err := s.findUsers(identifier)
+	if err != nil {
+		log.Printf("auth event=login_candidates_failed identifier=%s err=%v", maskIdentifier(identifier), err)
+		return nil, localizeAuthStoreError(err)
+	}
+	result := make([]domain.LoginCandidate, 0, len(users))
+	for _, user := range users {
+		result = append(result, domain.LoginCandidate{ID: user.ID, Username: user.Username, Email: user.Email})
+	}
+	return result, nil
+}
+
+func (s *Service) Login(identifier string, password string, userID string) (domain.AuthResult, error) {
+	loginKey := loginFailureKey(identifier, "")
+	if retryAfter, locked := s.loginLockRemaining(loginKey); locked {
+		log.Printf("auth event=login_locked identifier=%s user_id=%s retry_after=%s", maskIdentifier(identifier), strings.TrimSpace(userID), retryAfter.Round(time.Second))
+		return domain.AuthResult{}, loginLockedError(retryAfter)
+	}
+	log.Printf("auth event=login_start identifier=%s user_id=%s", maskIdentifier(identifier), strings.TrimSpace(userID))
+	user, err := s.selectUser(identifier, userID)
+	if err != nil {
+		if errors.Is(err, errInvalidCredentials) {
+			return domain.AuthResult{}, s.recordLoginFailure(loginKey, identifier, userID)
+		}
+		return domain.AuthResult{}, err
+	}
+	loginKey = loginFailureKey(identifier, user.ID)
+	if retryAfter, locked := s.loginLockRemaining(loginKey); locked {
+		log.Printf("auth event=login_locked identifier=%s user_id=%s retry_after=%s", maskIdentifier(identifier), user.ID, retryAfter.Round(time.Second))
+		return domain.AuthResult{}, loginLockedError(retryAfter)
+	}
+	if s.requireEmailVerification && !user.EmailVerified {
+		return domain.AuthResult{}, errors.New("邮箱尚未验证。")
+	}
+	if err = bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(password)); err != nil {
+		return domain.AuthResult{}, s.recordLoginFailure(loginKey, identifier, userID)
+	}
+	s.clearLoginFailures(loginKey)
+	log.Printf("auth event=login_success user_id=%s identifier=%s", user.ID, maskIdentifier(identifier))
+	result, err := s.issueAuthResult(user)
+	if err != nil {
+		return domain.AuthResult{}, err
+	}
+	// 普通登录不触发新手引导；只有注册和邮箱验证流程会显式标记新用户。
+	result.OnboardingRequired = false
+	return result, nil
+}
+
+func (s *Service) RequestEmailVerification(identifier string, userID string) (domain.EmailActionResult, error) {
+	log.Printf("auth event=email_verification_request identifier=%s user_id=%s", maskIdentifier(identifier), strings.TrimSpace(userID))
+	user, result, err := s.selectUserForEmailAction(identifier, userID)
+	if err != nil || result.RequiresSelection {
+		return result, err
+	}
+	if user.EmailVerified {
+		return domain.EmailActionResult{Message: "邮箱验证成功"}, nil
+	}
+	sent, sendErr := s.sendVerification(user)
+	if sendErr != nil {
+		return domain.EmailActionResult{}, sendErr
+	}
+	if sent {
+		return domain.EmailActionResult{Message: "验证邮件已发送。"}, nil
+	}
+	return domain.EmailActionResult{Message: "验证邮件发送失败。"}, nil
+}
+
+func (s *Service) VerifyEmail(token string) (domain.AuthResult, error) {
+	userID, err := s.consumeToken(token, "verify_email")
+	if err != nil {
+		log.Printf("auth event=email_verify_failed reason=invalid_or_expired_token")
+		return domain.AuthResult{}, err
+	}
+	if err = s.store.SetUserEmailVerified(userID, true); err != nil {
+		log.Printf("auth event=email_verify_failed user_id=%s err=%v", userID, err)
+		return domain.AuthResult{}, errors.New("邮箱验证失败，请稍后重试。")
+	}
+	user, err := s.store.GetUserByID(userID)
+	if err != nil {
+		log.Printf("auth event=email_verify_failed user_id=%s err=%v", userID, err)
+		return domain.AuthResult{}, errors.New("邮箱验证失败，请稍后重试。")
+	}
+	log.Printf("auth event=email_verify_success user_id=%s", userID)
+	result, err := s.issueAuthResult(user)
+	if err != nil {
+		return domain.AuthResult{}, err
+	}
+	// 邮箱验证完成代表新注册流程完成，首次进入时显示新手引导。
+	result.OnboardingRequired = true
+	return result, nil
+}
+
+func (s *Service) RequestPasswordReset(identifier string, userID string) (domain.EmailActionResult, error) {
+	user, result, err := s.selectUserForEmailAction(identifier, userID)
+	if err != nil || result.RequiresSelection {
+		return result, err
+	}
+	if s.mailer == nil {
+		log.Printf("auth event=password_reset_failed identifier=%s reason=smtp_not_configured", maskIdentifier(identifier))
+		return domain.EmailActionResult{}, errors.New("密码找回暂不可用，请联系管理员配置邮箱服务。")
+	}
+	if retryAfter, ok := s.reserveEmailCooldown("reset_password", user.Email); !ok {
+		log.Printf("auth event=email_rate_limited purpose=reset_password email=%s retry_after=%s", maskEmail(user.Email), retryAfter.Round(time.Second))
+		return domain.EmailActionResult{}, emailRateLimitedError(retryAfter)
+	}
+	raw, err := s.createToken(user.ID, "reset_password")
+	if err != nil {
+		s.releaseEmailCooldown("reset_password", user.Email)
+		log.Printf("auth event=password_reset_failed user_id=%s err=%v", user.ID, err)
+		return domain.EmailActionResult{}, errors.New("密码重置邮件准备失败，请稍后重试。")
+	}
+	resetURL := s.tokenURL("/login", "reset", raw)
+	if err = s.mailer.SendPasswordReset(context.Background(), user.Email, user.Username, resetURL); err != nil {
+		log.Printf("auth event=email_send_failed purpose=reset_password email=%s err=%v", maskEmail(user.Email), err)
+		return domain.EmailActionResult{}, errors.New("密码重置邮件发送失败，请稍后重试。")
+	}
+	log.Printf("auth event=email_send_success purpose=reset_password email=%s", maskEmail(user.Email))
+	return domain.EmailActionResult{Message: "密码重置邮件已发送。"}, nil
+}
+
+func (s *Service) ResetPassword(token string, password string) error {
+	if err := validatePassword(password); err != nil {
+		return err
+	}
+	userID, err := s.consumeToken(token, "reset_password")
+	if err != nil {
+		return err
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	if err != nil {
+		return errors.New("密码更新失败，请稍后重试。")
+	}
+	if err := s.store.UpdateUserPassword(userID, string(hash)); err != nil {
+		log.Printf("auth event=password_reset_failed user_id=%s err=%v", userID, err)
+		return errors.New("密码更新失败，请稍后重试。")
+	}
+	if user, lookupErr := s.store.GetUserByID(userID); lookupErr == nil {
+		s.clearLoginFailures(loginFailureKey(user.Username, user.ID))
+	}
+	log.Printf("auth event=password_reset_success user_id=%s", userID)
+	return nil
+}
+
+func (s *Service) RequestUsernameRecovery(email string) error {
+	email, err := normalizeEmail(email)
+	if err != nil {
+		return err
+	}
+	if s.mailer == nil {
+		return errors.New("用户名找回暂不可用，请联系管理员配置邮箱服务。")
+	}
+	users, err := s.store.ListUsersByEmail(email)
+	if err != nil || len(users) == 0 {
+		return nil // Keep the result neutral to avoid account enumeration.
+	}
+	usernames := make([]string, 0, len(users))
+	for _, user := range users {
+		usernames = append(usernames, user.Username)
+	}
+	if retryAfter, ok := s.reserveEmailCooldown("username_recovery", email); !ok {
+		log.Printf("auth event=email_rate_limited purpose=username_recovery email=%s retry_after=%s", maskEmail(email), retryAfter.Round(time.Second))
+		return emailRateLimitedError(retryAfter)
+	}
+	if err := s.mailer.SendUsernameRecovery(context.Background(), email, usernames); err != nil {
+		log.Printf("auth event=email_send_failed purpose=username_recovery email=%s err=%v", maskEmail(email), err)
+		return errors.New("用户名找回邮件发送失败，请稍后重试。")
+	}
+	log.Printf("auth event=email_send_success purpose=username_recovery email=%s", maskEmail(email))
+	return nil
+}
+
+func (s *Service) findUsers(identifier string) ([]domain.User, error) {
+	identifier = strings.TrimSpace(identifier)
+	if strings.Contains(identifier, "@") {
+		email, err := normalizeEmail(identifier)
+		if err != nil {
+			return nil, err
+		}
+		return s.store.ListUsersByEmail(email)
+	}
+	user, err := s.store.GetUserByUsername(identifier)
+	if err != nil {
+		return nil, err
+	}
+	return []domain.User{user}, nil
+}
+
+func (s *Service) selectUser(identifier string, userID string) (domain.User, error) {
+	users, err := s.findUsers(identifier)
+	if err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "user not found") {
+			return domain.User{}, errInvalidCredentials
+		}
+		log.Printf("auth event=login_lookup_failed identifier=%s err=%v", maskIdentifier(identifier), err)
+		return domain.User{}, errors.New("账号查询失败，请稍后重试。")
+	}
+	if len(users) == 0 {
+		return domain.User{}, errInvalidCredentials
+	}
+	if len(users) > 1 && strings.TrimSpace(userID) == "" {
+		return domain.User{}, errors.New("该邮箱关联多个账号，请选择要登录的账号。")
+	}
+	for _, user := range users {
+		if len(users) == 1 || user.ID == userID {
+			return user, nil
+		}
+	}
+	return domain.User{}, errors.New("账号选择无效，请重新选择。")
+}
+
+func (s *Service) selectUserForEmailAction(identifier string, userID string) (domain.User, domain.EmailActionResult, error) {
+	users, err := s.findUsers(identifier)
+	if err != nil || len(users) == 0 {
+		return domain.User{}, domain.EmailActionResult{Message: "如果账号存在，邮件将发送到对应邮箱。"}, nil
+	}
+	candidates := make([]domain.LoginCandidate, 0, len(users))
+	for _, user := range users {
+		candidates = append(candidates, domain.LoginCandidate{ID: user.ID, Username: user.Username, Email: user.Email})
+	}
+	if len(users) > 1 && strings.TrimSpace(userID) == "" {
+		return domain.User{}, domain.EmailActionResult{RequiresSelection: true, Candidates: candidates}, nil
+	}
+	for _, user := range users {
+		if len(users) == 1 || user.ID == userID {
+			return user, domain.EmailActionResult{}, nil
+		}
+	}
+	return domain.User{}, domain.EmailActionResult{}, errors.New("账号选择无效，请重新选择。")
+}
+
+func (s *Service) sendVerification(user domain.User) (bool, error) {
+	return s.sendVerificationWithCooldown(user, false)
+}
+
+func (s *Service) sendVerificationWithCooldown(user domain.User, cooldownReserved bool) (bool, error) {
+	if s.mailer == nil {
+		return false, errors.New("邮箱验证暂不可用：未配置 SMTP。")
+	}
+	if !cooldownReserved {
+		if retryAfter, ok := s.reserveEmailCooldown("verify_email", user.Email); !ok {
+			log.Printf("auth event=email_rate_limited purpose=verify_email email=%s retry_after=%s", maskEmail(user.Email), retryAfter.Round(time.Second))
+			return false, emailRateLimitedError(retryAfter)
+		}
+	}
+	raw, err := s.createToken(user.ID, "verify_email")
+	if err != nil {
+		s.releaseEmailCooldown("verify_email", user.Email)
+		log.Printf("auth event=email_send_failed purpose=verify_email email=%s err=%v", maskEmail(user.Email), err)
+		return false, errors.New("验证邮件准备失败，请稍后重试。")
+	}
+	if err = s.mailer.SendEmailVerification(context.Background(), user.Email, user.Username, s.tokenURL("/login", "verify", raw)); err != nil {
+		log.Printf("auth event=email_send_failed purpose=verify_email email=%s err=%v", maskEmail(user.Email), err)
+		return false, errors.New("验证邮件发送失败，请稍后重试。")
+	}
+	log.Printf("auth event=email_send_success purpose=verify_email email=%s", maskEmail(user.Email))
+	return true, nil
+}
+
+func (s *Service) createToken(userID string, purpose string) (string, error) {
+	bytes := make([]byte, 32)
+	if _, err := rand.Read(bytes); err != nil {
+		return "", err
+	}
+	raw := hex.EncodeToString(bytes)
+	hash := sha256.Sum256([]byte(raw))
+	if err := s.store.CreateAuthToken(userID, purpose, hex.EncodeToString(hash[:]), time.Now().Add(30*time.Minute)); err != nil {
+		return "", err
+	}
+	return raw, nil
+}
+
+func (s *Service) consumeToken(raw string, purpose string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", errors.New("验证链接无效或已过期。")
+	}
+	hash := sha256.Sum256([]byte(raw))
+	userID, err := s.store.ConsumeAuthToken(hex.EncodeToString(hash[:]), purpose, time.Now())
+	if err != nil {
+		return "", errors.New("验证链接无效或已过期。")
+	}
+	return userID, nil
+}
+
+func (s *Service) tokenURL(path string, key string, token string) string {
+	return s.publicAppURL + path + "?" + url.Values{key: []string{token}}.Encode()
+}
+
+func (s *Service) issueAuthResult(user domain.User) (domain.AuthResult, error) {
+	accessToken, err := auth.CreateAccessToken(s.jwtSecret, user.ID, user.Email)
+	if err != nil {
+		return domain.AuthResult{}, err
+	}
+	result := domain.AuthResult{AccessToken: accessToken, UserID: user.ID}
+	if s.session == nil {
+		return result, nil
+	}
+	refreshToken, err := newRefreshToken(user.ID)
+	if err != nil {
+		return domain.AuthResult{}, err
+	}
+	if err = s.session.SetRefreshToken(context.Background(), user.ID, hashRefreshToken(refreshToken)); err != nil {
+		return domain.AuthResult{}, errors.New("session is unavailable")
+	}
+	result.RefreshToken = refreshToken
+	return result, nil
+}
+
+func newRefreshToken(userID string) (string, error) {
+	secret := make([]byte, 32)
+	if _, err := rand.Read(secret); err != nil {
+		return "", err
+	}
+	return userID + "." + base64.RawURLEncoding.EncodeToString(secret), nil
+}
+
+func refreshTokenUserID(token string) (string, bool) {
+	separator := strings.LastIndex(token, ".")
+	if separator <= 0 || separator == len(token)-1 {
+		return "", false
+	}
+	return token[:separator], true
+}
+
+func hashRefreshToken(token string) string {
+	hash := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(hash[:])
+}
+
+// Refresh rotates a valid independent refresh token without parsing the access token.
+func (s *Service) Refresh(refreshToken string) (domain.AuthResult, error) {
+	if s.session == nil {
+		return domain.AuthResult{}, errors.New("登录服务暂不可用，请稍后重试。")
+	}
+	userID, ok := refreshTokenUserID(refreshToken)
+	if !ok {
+		return domain.AuthResult{}, errors.New("登录状态已失效，请重新登录。")
+	}
+	stored, err := s.session.GetRefreshToken(context.Background(), userID)
+	if err != nil || stored == "" || stored != hashRefreshToken(refreshToken) {
+		return domain.AuthResult{}, errors.New("登录状态已失效，请重新登录。")
+	}
+	user, err := s.store.GetUserByID(userID)
+	if err != nil {
+		return domain.AuthResult{}, errors.New("登录状态已失效，请重新登录。")
+	}
+	return s.issueAuthResult(user)
+}
+
+// RefreshLegacyAccessToken allows one release-cycle migration from sessions that
+// stored the access token itself. It cannot recover expired or rotated JWTs.
+func (s *Service) RefreshLegacyAccessToken(accessToken string) (domain.AuthResult, error) {
+	if s.session == nil {
+		return domain.AuthResult{}, errors.New("登录服务暂不可用，请稍后重试。")
+	}
+	claims, err := auth.ParseAccessToken(s.jwtSecret, accessToken)
+	if err != nil {
+		return domain.AuthResult{}, err
+	}
+	stored, err := s.session.GetRefreshToken(context.Background(), claims.UserID)
+	if err != nil || stored == "" || stored != accessToken {
+		return domain.AuthResult{}, errors.New("登录状态已失效，请重新登录。")
+	}
+	user, err := s.store.GetUserByID(claims.UserID)
+	if err != nil {
+		return domain.AuthResult{}, errors.New("登录状态已失效，请重新登录。")
+	}
+	return s.issueAuthResult(user)
 }
 
 func (s *Service) Logout(userID string) error {
@@ -232,6 +1022,14 @@ func buildTTSConfigView(config domain.TTSConfig) domain.TTSConfigView {
 	}
 }
 
+func buildASRConfigView(config domain.ASRConfig) domain.ASRConfigView {
+	apiKey := strings.TrimSpace(config.APIKey)
+	return domain.ASRConfigView{
+		Provider: strings.TrimSpace(config.Provider), Model: strings.TrimSpace(config.Model), BaseURL: strings.TrimSpace(config.BaseURL),
+		HasAPIKey: apiKey != "", APIKeyPreview: previewAPIKey(apiKey), AppID: strings.TrimSpace(config.AppID), UpdatedAt: config.UpdatedAt,
+	}
+}
+
 func previewAPIKey(apiKey string) string {
 	if apiKey == "" {
 		return ""
@@ -243,7 +1041,11 @@ func previewAPIKey(apiKey string) string {
 }
 
 func (s *Service) Me(userID string) (domain.User, error) {
-	return s.store.GetUserByID(userID)
+	user, err := s.store.GetUserByID(userID)
+	if err != nil {
+		return domain.User{}, err
+	}
+	return decorateLearningProgress(user), nil
 }
 
 func (s *Service) GetModelConfig() (domain.ModelConfigView, error) {
@@ -254,6 +1056,9 @@ func (s *Service) GetModelConfig() (domain.ModelConfigView, error) {
 }
 
 func (s *Service) UpdateModelConfig(input domain.ModelConfigUpdate) (domain.ModelConfigView, error) {
+	if s.miniProgramEdition {
+		return domain.ModelConfigView{}, errors.New("model configuration is managed by the online service in mini program edition")
+	}
 	if s.modelConfig == nil {
 		return domain.ModelConfigView{}, errors.New("model management unavailable")
 	}
@@ -393,6 +1198,9 @@ func (s *Service) GetTTSConfig() (domain.TTSConfigView, error) {
 }
 
 func (s *Service) UpdateTTSConfig(input domain.TTSConfigUpdate) (domain.TTSConfigView, error) {
+	if s.miniProgramEdition {
+		return domain.TTSConfigView{}, errors.New("tts configuration is managed by the online service in mini program edition")
+	}
 	if s.ttsConfig == nil {
 		return domain.TTSConfigView{}, errors.New("tts management unavailable")
 	}
@@ -463,23 +1271,314 @@ func (s *Service) UpdateTTSConfig(input domain.TTSConfigUpdate) (domain.TTSConfi
 	return buildTTSConfigView(saved), nil
 }
 
+type oauthAccountLister interface {
+	ListOAuthAccounts(provider string) ([]domain.OAuthAccount, error)
+}
+
 func (s *Service) ExportOAuthAccounts(provider string) (string, error) {
-	accounts, err := s.store.ListOAuthAccounts(provider)
+	lister, ok := s.store.(oauthAccountLister)
+	if !ok {
+		return "", errors.New("oauth account export unavailable")
+	}
+	accounts, err := lister.ListOAuthAccounts(provider)
 	if err != nil {
 		return "", err
 	}
 	lines := make([]string, 0, len(accounts))
 	for _, account := range accounts {
 		email := strings.TrimSpace(account.Email)
-		provider := strings.TrimSpace(account.Provider)
+		accountProvider := strings.TrimSpace(account.Provider)
 		clientID := strings.TrimSpace(account.ClientID)
 		refreshToken := strings.TrimSpace(account.RefreshToken)
-		if email == "" || provider == "" || clientID == "" || refreshToken == "" {
+		if email == "" || accountProvider == "" || clientID == "" || refreshToken == "" {
 			continue
 		}
-		lines = append(lines, strings.Join([]string{email, provider, clientID, refreshToken}, "----"))
+		lines = append(lines, strings.Join([]string{email, accountProvider, clientID, refreshToken}, "----"))
 	}
 	return strings.Join(lines, "\n"), nil
+}
+
+func (s *Service) GetASRConfig() (domain.ASRConfigView, error) {
+	if s.asrConfig == nil {
+		return domain.ASRConfigView{}, errors.New("asr management unavailable")
+	}
+	return buildASRConfigView(s.asrConfig.GetASRConfig()), nil
+}
+
+func (s *Service) UpdateASRConfig(input domain.ASRConfigUpdate) (domain.ASRConfigView, error) {
+	if s.miniProgramEdition {
+		return domain.ASRConfigView{}, errors.New("asr configuration is managed by the online service in mini program edition")
+	}
+	if s.asrConfig == nil {
+		return domain.ASRConfigView{}, errors.New("asr management unavailable")
+	}
+	current := s.asrConfig.GetASRConfig()
+	provider := normalizeASRProvider(input.Provider, current.Provider)
+	changed := !strings.EqualFold(provider, current.Provider)
+	next := current
+	next.Provider = provider
+	next.Model = strings.TrimSpace(input.Model)
+	if next.Model == "" {
+		if changed {
+			next.Model = defaultASRModel(provider)
+		} else {
+			next.Model = current.Model
+		}
+	}
+	next.BaseURL = strings.TrimRight(strings.TrimSpace(input.BaseURL), "/")
+	if next.BaseURL == "" {
+		if changed {
+			next.BaseURL = defaultASRBaseURL(provider)
+		} else {
+			next.BaseURL = current.BaseURL
+		}
+	}
+	if next.BaseURL == "" {
+		return domain.ASRConfigView{}, errors.New("asr base url is required")
+	}
+	if strings.TrimSpace(input.APIKey) != "" {
+		next.APIKey = strings.TrimSpace(input.APIKey)
+	} else if input.ClearAPIKey || changed {
+		next.APIKey = ""
+	}
+	if provider == "DOUBAO" {
+		if strings.TrimSpace(input.AppID) != "" || changed {
+			next.AppID = strings.TrimSpace(input.AppID)
+		}
+	} else {
+		next.AppID = ""
+	}
+	next.UpdatedAt = time.Now().UTC()
+	saved, err := s.store.SaveASRConfig(next)
+	if err != nil {
+		return domain.ASRConfigView{}, err
+	}
+	s.asrConfig.UpdateASRConfig(saved)
+	return buildASRConfigView(saved), nil
+}
+
+func normalizeASRProvider(input, fallback string) string {
+	value := strings.ToUpper(strings.TrimSpace(input))
+	if value == "" {
+		value = strings.ToUpper(strings.TrimSpace(fallback))
+	}
+	switch value {
+	case "XIAOMI", "ALIYUN", "OPENAI", "DOUBAO", "GEMINI", "MINIMAX":
+		return value
+	}
+	return "OPENAI_COMPATIBLE"
+}
+
+func defaultASRBaseURL(provider string) string {
+	switch strings.ToUpper(strings.TrimSpace(provider)) {
+	case "XIAOMI":
+		return "https://api.xiaomimimo.com/v1"
+	case "ALIYUN":
+		return "https://dashscope.aliyuncs.com/compatible-mode/v1"
+	case "DOUBAO":
+		return "https://openspeech.bytedance.com/api/v3/auc/bigmodel/recognize/flash"
+	case "GEMINI":
+		return "https://generativelanguage.googleapis.com/v1beta"
+	case "MINIMAX":
+		return "https://api.minimax.io/v1"
+	}
+	return "https://api.openai.com/v1"
+}
+func defaultASRModel(provider string) string {
+	switch strings.ToUpper(strings.TrimSpace(provider)) {
+	case "XIAOMI":
+		return "mimo-v2.5-asr"
+	case "ALIYUN":
+		return "qwen3-asr-flash"
+	case "DOUBAO":
+		return "bigmodel"
+	case "GEMINI":
+		return "gemini-2.5-flash"
+	case "MINIMAX":
+		return "speech-2.8-hd"
+	}
+	return "gpt-4o-mini-transcribe"
+}
+
+func (s *Service) VoiceProfiles(userID string) ([]domain.VoiceProfile, error) {
+	if s.isDemoAccount(userID) {
+		if err := s.ensureDemoVoiceProfiles(userID); err != nil {
+			return nil, err
+		}
+	}
+	return s.store.ListVoiceProfiles(userID)
+}
+
+func (s *Service) CreateVoiceProfile(userID string, name string, prompt string, language string) (domain.VoiceProfile, error) {
+	if s.isDemoAccount(userID) {
+		return s.createDemoVoiceProfile(userID, name, prompt, language)
+	}
+	if err := s.rejectDemoAccountAI(userID); err != nil {
+		return domain.VoiceProfile{}, err
+	}
+	name = strings.TrimSpace(name)
+	prompt = strings.TrimSpace(prompt)
+	language = strings.ToUpper(strings.TrimSpace(language))
+	if len([]rune(name)) < 2 || len([]rune(name)) > 40 {
+		return domain.VoiceProfile{}, errors.New("voice profile name must be 2-40 characters")
+	}
+	if len([]rune(prompt)) < 8 || len([]rune(prompt)) > 500 {
+		return domain.VoiceProfile{}, errors.New("voice design prompt must be 8-500 characters")
+	}
+	if language != "CANTONESE" && language != "ENGLISH" {
+		return domain.VoiceProfile{}, errors.New("voice language must be CANTONESE or ENGLISH")
+	}
+	if _, ok := s.tts.(VoiceDesigner); !ok {
+		return domain.VoiceProfile{}, errors.New("voice design is unavailable: configure Xiaomi TTS first")
+	}
+	profile := domain.VoiceProfile{
+		ID:                uuid.NewString(),
+		UserID:            userID,
+		Name:              name,
+		Prompt:            prompt,
+		Language:          language,
+		Provider:          "XIAOMI",
+		Model:             "mimo-v2.5-tts-voicedesign",
+		Status:            "GENERATING",
+		GenerationMessage: "音色设计任务已排队",
+		CreatedAt:         time.Now(),
+	}
+	release, err := s.reserveAIRequest(userID)
+	if err != nil {
+		return domain.VoiceProfile{}, err
+	}
+	if err := s.ConsumeAIConfidence(userID, AICreditActionVoiceDesign, profile.ID, aiCreditAmount(AICreditActionVoiceDesign)); err != nil {
+		release()
+		return domain.VoiceProfile{}, err
+	}
+	saved, err := s.store.SaveVoiceProfile(profile)
+	if err != nil {
+		release()
+		s.RefundAIConfidence(userID, AICreditActionVoiceDesign, profile.ID, aiCreditAmount(AICreditActionVoiceDesign))
+		return domain.VoiceProfile{}, err
+	}
+	if !s.tasks.enqueue(func(ctx context.Context) {
+		defer release()
+		s.designVoiceProfileAsync(ctx, saved)
+	}) {
+		release()
+		s.RefundAIConfidence(userID, AICreditActionVoiceDesign, saved.ID, aiCreditAmount(AICreditActionVoiceDesign))
+		saved.Status = "FAILED"
+		saved.GenerationMessage = "后台任务队列繁忙，请稍后重试"
+		return s.store.SaveVoiceProfile(saved)
+	}
+	s.trackFeature("VOICE_DESIGN_REQUESTED")
+	return saved, nil
+}
+
+func (s *Service) designVoiceProfileAsync(ctx context.Context, profile domain.VoiceProfile) {
+	designer, ok := s.tts.(VoiceDesigner)
+	if !ok {
+		s.RefundAIConfidence(profile.UserID, AICreditActionVoiceDesign, profile.ID, aiCreditAmount(AICreditActionVoiceDesign))
+		profile.Status = "FAILED"
+		profile.GenerationMessage = "小米 VoiceDesign 未配置"
+		_, _ = s.store.SaveVoiceProfile(profile)
+		return
+	}
+	profile.GenerationMessage = "正在根据提示词设计音色"
+	_, _ = s.store.SaveVoiceProfile(profile)
+	previewAudioURL, err := designer.DesignVoice(ctx, profile.Prompt, profile.Language)
+	if err != nil {
+		log.Printf("voice design failed profile_id=%s err=%v", profile.ID, err)
+		s.RefundAIConfidence(profile.UserID, AICreditActionVoiceDesign, profile.ID, aiCreditAmount(AICreditActionVoiceDesign))
+		profile.Status = "FAILED"
+		profile.GenerationMessage = "音色生成失败，请检查小米 TTS 配置后重试"
+		_, _ = s.store.SaveVoiceProfile(profile)
+		return
+	}
+	if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(previewAudioURL)), "data:audio/") {
+		s.RefundAIConfidence(profile.UserID, AICreditActionVoiceDesign, profile.ID, aiCreditAmount(AICreditActionVoiceDesign))
+		profile.Status = "FAILED"
+		profile.GenerationMessage = "音色服务未返回可保存的音频样本"
+		_, _ = s.store.SaveVoiceProfile(profile)
+		return
+	}
+	profile.PreviewAudioURL = previewAudioURL
+	profile.Status = "PREVIEW"
+	profile.GenerationMessage = "音色已生成，请完整试听确认；确认后才能用于剧场"
+	if _, err = s.store.SaveVoiceProfile(profile); err != nil {
+		log.Printf("save completed voice profile failed profile_id=%s err=%v", profile.ID, err)
+	}
+}
+
+func (s *Service) ApproveVoiceProfile(userID string, profileID string) (domain.VoiceProfile, error) {
+	userID = strings.TrimSpace(userID)
+	profileID = strings.TrimSpace(profileID)
+	if userID == "" || profileID == "" {
+		return domain.VoiceProfile{}, errors.New("voice profile not found")
+	}
+	profiles, err := s.store.ListVoiceProfiles(userID)
+	if err != nil {
+		return domain.VoiceProfile{}, err
+	}
+	var profile domain.VoiceProfile
+	found := false
+	for _, candidate := range profiles {
+		if candidate.ID == profileID {
+			profile = candidate
+			found = true
+			break
+		}
+	}
+	if !found {
+		return domain.VoiceProfile{}, errors.New("voice profile not found")
+	}
+	if profile.Status == "READY" {
+		return profile, nil
+	}
+	if profile.Status != "PREVIEW" {
+		return domain.VoiceProfile{}, errors.New("voice profile is not ready for approval")
+	}
+	if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(profile.PreviewAudioURL)), "data:audio/") {
+		return domain.VoiceProfile{}, errors.New("voice profile preview audio is unavailable")
+	}
+	profile.Status = "READY"
+	profile.GenerationMessage = "音色已确认，可用于剧场"
+	return s.store.SaveVoiceProfile(profile)
+}
+
+func (s *Service) DeleteVoiceProfile(userID string, profileID string) error {
+	return s.store.DeleteVoiceProfile(userID, strings.TrimSpace(profileID))
+}
+
+func (s *Service) selectedVoiceProfiles(userID string, profileIDs []string) ([]domain.VoiceProfile, error) {
+	if len(profileIDs) == 0 {
+		return nil, errors.New("select at least one voice profile")
+	}
+	profiles, err := s.store.ListVoiceProfiles(userID)
+	if err != nil {
+		return nil, err
+	}
+	byID := make(map[string]domain.VoiceProfile, len(profiles))
+	for _, profile := range profiles {
+		byID[profile.ID] = profile
+	}
+	selected := make([]domain.VoiceProfile, 0, len(profileIDs))
+	seen := make(map[string]struct{}, len(profileIDs))
+	for _, profileID := range profileIDs {
+		profileID = strings.TrimSpace(profileID)
+		if profileID == "" {
+			continue
+		}
+		if _, exists := seen[profileID]; exists {
+			continue
+		}
+		profile, exists := byID[profileID]
+		if !exists || profile.Status != "READY" || !strings.HasPrefix(strings.ToLower(strings.TrimSpace(profile.PreviewAudioURL)), "data:audio/") {
+			return nil, errors.New("selected voice profile is unavailable")
+		}
+		seen[profileID] = struct{}{}
+		selected = append(selected, profile)
+	}
+	if len(selected) == 0 {
+		return nil, errors.New("select at least one ready voice profile")
+	}
+	return selected, nil
 }
 
 func normalizeTTSProvider(input string, fallback string) string {
@@ -577,7 +1676,11 @@ func (s *Service) UpdateProfile(userID string, nickname string, avatarURL string
 	nickname = strings.TrimSpace(nickname)
 	avatarURL = strings.TrimSpace(avatarURL)
 	bio = strings.TrimSpace(bio)
-	return s.store.UpdateUserProfile(userID, nickname, avatarURL, bio)
+	user, err := s.store.UpdateUserProfile(userID, nickname, avatarURL, bio)
+	if err != nil {
+		return domain.User{}, err
+	}
+	return decorateLearningProgress(user), nil
 }
 
 func (s *Service) MeFromToken(token string) (domain.User, error) {
@@ -589,31 +1692,82 @@ func (s *Service) MeFromToken(token string) (domain.User, error) {
 }
 
 func (s *Service) GenerateTheater(userID string, language string, topic string, difficulty float64, mode string) (domain.Theater, error) {
-	requiredQuiz := ielts.ListeningProfileFromTopic(topic, difficulty).QuizCount
+	return s.GenerateTheaterWithVoices(userID, language, topic, difficulty, mode, "AUTO", nil)
+}
+
+func (s *Service) GenerateTheaterWithVoices(userID string, language string, topic string, difficulty float64, mode string, voiceMode string, voiceProfileIDs []string) (domain.Theater, error) {
+	if s.isDemoAccount(userID) {
+		return s.generateDemoTheater(userID, language, topic, difficulty, mode)
+	}
+	if err := s.rejectDemoAccountAI(userID); err != nil {
+		return domain.Theater{}, err
+	}
+	voiceMode = strings.ToUpper(strings.TrimSpace(voiceMode))
+	if voiceMode == "" {
+		voiceMode = "AUTO"
+	}
+	if voiceMode != "AUTO" && voiceMode != "LIBRARY" {
+		return domain.Theater{}, errors.New("voice mode must be AUTO or LIBRARY")
+	}
+	var voiceProfiles []domain.VoiceProfile
+	var err error
+	if voiceMode == "LIBRARY" {
+		voiceProfiles, err = s.selectedVoiceProfiles(userID, voiceProfileIDs)
+		if err != nil {
+			return domain.Theater{}, err
+		}
+	}
+	requiredQuiz := 2
+	if difficulty >= 7.0 {
+		requiredQuiz = 3
+	}
 	preparedTopic := prepareTheaterTopic(language, topic)
 	placeholder := domain.Theater{
-		ID:            uuid.NewString(),
-		UserID:        userID,
-		Language:      language,
-		Topic:         topic,
-		Difficulty:    difficulty,
-		Mode:          mode,
-		Status:        "GENERATING",
-		Dialogues:     []domain.Dialogue{},
-		QuizQuestions: []domain.QuizQuestion{},
-		CreatedAt:     time.Now(),
+		ID:                 uuid.NewString(),
+		UserID:             userID,
+		Language:           language,
+		Topic:              topic,
+		Difficulty:         difficulty,
+		Mode:               mode,
+		Status:             "GENERATING",
+		GenerationProgress: 5,
+		GenerationMessage:  "任务已排队",
+		Dialogues:          []domain.Dialogue{},
+		QuizQuestions:      []domain.QuizQuestion{},
+		ProductionApproval: contentquality.PendingApproval(),
+		CreatedAt:          time.Now(),
 	}
-	saved, err := s.store.SaveTheater(placeholder)
+	release, err := s.reserveAIRequest(userID)
 	if err != nil {
 		return domain.Theater{}, err
 	}
-	go s.generateTheaterAsync(saved, preparedTopic, requiredQuiz)
+	if err = s.ConsumeAIConfidence(userID, AICreditActionTheaterGeneration, placeholder.ID, aiCreditAmount(AICreditActionTheaterGeneration)); err != nil {
+		release()
+		return domain.Theater{}, err
+	}
+	saved, err := s.store.SaveTheater(placeholder)
+	if err != nil {
+		release()
+		s.RefundAIConfidence(userID, AICreditActionTheaterGeneration, placeholder.ID, aiCreditAmount(AICreditActionTheaterGeneration))
+		return domain.Theater{}, err
+	}
+	if !s.tasks.enqueue(func(ctx context.Context) {
+		defer release()
+		s.generateTheaterAsync(ctx, saved, preparedTopic, requiredQuiz, voiceProfiles)
+	}) {
+		release()
+		s.RefundAIConfidence(userID, AICreditActionTheaterGeneration, saved.ID, aiCreditAmount(AICreditActionTheaterGeneration))
+		_ = s.updateTheaterProgress(saved.ID, "FAILED", 0, "后台任务队列繁忙，请稍后重试")
+		return s.store.GetTheater(saved.ID)
+	}
+	s.trackFeature("THEATER_GENERATION_REQUESTED")
 	return saved, nil
 }
 
-func (s *Service) generateTheaterAsync(theater domain.Theater, preparedTopic string, requiredQuiz int) {
+func (s *Service) generateTheaterAsync(ctx context.Context, theater domain.Theater, preparedTopic string, requiredQuiz int, voiceProfiles []domain.VoiceProfile) {
 	var dialogues []domain.Dialogue
 	var quiz []domain.QuizQuestion
+	_ = s.updateTheaterProgress(theater.ID, "GENERATING", 15, "正在生成剧场文本")
 
 	if s.generator == nil {
 		err := errors.New("content generator is not configured")
@@ -621,10 +1775,11 @@ func (s *Service) generateTheaterAsync(theater domain.Theater, preparedTopic str
 		s.markTheaterGenerationFailed(theater, err)
 		return
 	} else {
-		generated, q, err := s.generator.Generate(context.Background(), theater.Language, preparedTopic, theater.Difficulty, theater.Mode)
+		generated, q, err := s.generator.Generate(ctx, theater.Language, preparedTopic, theater.Difficulty, theater.Mode)
 		if err != nil {
 			log.Printf("model generate failed theater_id=%s err=%v", theater.ID, err)
-			s.markTheaterGenerationFailed(theater, err)
+			s.RefundAIConfidence(theater.UserID, AICreditActionTheaterGeneration, theater.ID, aiCreditAmount(AICreditActionTheaterGeneration))
+			_ = s.updateTheaterProgress(theater.ID, "FAILED", 0, "文本生成失败，请稍后重试")
 			return
 		} else {
 			if len(generated) == 0 || dialogueLooksTemplated(generated) {
@@ -644,49 +1799,110 @@ func (s *Service) generateTheaterAsync(theater domain.Theater, preparedTopic str
 			}
 		}
 	}
-	dialogues = normalizeGeneratedDialoguesForDelivery(theater.Language, dialogues)
-	quiz = normalizeGeneratedQuizForDelivery(theater.Language, quiz)
-	if err := validateGeneratedPracticeForDelivery(theater.Language, false, dialogues, quiz); err != nil {
-		log.Printf("generated theater quality guard failed theater_id=%s err=%v", theater.ID, err)
-		s.markTheaterGenerationFailed(theater, err)
-		return
-	}
+	_ = s.updateTheaterProgress(theater.ID, "GENERATING", 55, "文本已生成，正在合成语音")
+	audioSuccessCount := 0
 	if s.tts != nil {
-		voicePair := selectDialogueVoicePair(theater.Topic)
+		voicePair := selectDialogueVoicePair(theater.ID, theater.Topic)
+		voiceStyles := assignDialogueVoiceStyles(dialogues, voicePair, voiceProfiles)
+		var audioMu sync.Mutex
+		var audioWG sync.WaitGroup
+		completedCount := 0
 		for i := range dialogues {
-			voiceStyle := voicePair[i%2]
-			audioURL, err := s.synthesizeAudio(context.Background(), dialogues[i].Text, theater.Language, voiceStyle, "theater", theater.ID)
-			if err != nil {
-				log.Printf("tts failed theater_id=%s index=%d err=%v", theater.ID, i, err)
-				continue
-			}
-			if strings.TrimSpace(audioURL) == "" {
-				log.Printf("tts returned empty audio url theater_id=%s index=%d", theater.ID, i)
-				continue
-			}
-			dialogues[i].AudioURL = audioURL
+			index := i
+			audioWG.Add(1)
+			go func() {
+				defer audioWG.Done()
+				dialogueContext := buildDialogueTTSContext(theater.Topic, dialogues, index)
+				audioURL, err := s.synthesizeWithTTSContextLimit(ctx, dialogues[index].Text, theater.Language, voiceStyles[index], dialogueContext)
+				audioMu.Lock()
+				defer audioMu.Unlock()
+				completedCount++
+				progress := 55 + (completedCount * 35 / max(1, len(dialogues)))
+				_ = s.updateTheaterProgress(theater.ID, "GENERATING", progress, fmt.Sprintf("正在合成语音 %d/%d", completedCount, len(dialogues)))
+				if err != nil {
+					log.Printf("tts failed theater_id=%s index=%d err=%v", theater.ID, index, err)
+					return
+				}
+				if strings.TrimSpace(audioURL) == "" {
+					log.Printf("tts returned empty audio url theater_id=%s index=%d", theater.ID, index)
+					return
+				}
+				dialogues[index].AudioURL = audioURL
+				audioSuccessCount++
+			}()
 		}
+		audioWG.Wait()
 	} else {
 		log.Printf("tts disabled: synthesizer is nil theater_id=%s", theater.ID)
 	}
 	current, err := s.store.GetTheater(theater.ID)
 	if err != nil {
 		log.Printf("skip ready theater persist theater_id=%s err=%v", theater.ID, err)
+		s.RefundAIConfidence(theater.UserID, AICreditActionTheaterGeneration, theater.ID, aiCreditAmount(AICreditActionTheaterGeneration))
 		return
 	}
 	theater.Status = "READY"
+	theater.GenerationProgress = 100
+	theater.GenerationMessage = theaterGenerationCompletionMessage(audioSuccessCount, len(dialogues))
 	theater.Dialogues = dialogues
 	theater.QuizQuestions = quiz
 	theater.IsFavorite = current.IsFavorite
 	theater.ShareCode = current.ShareCode
 	theater.CreatedAt = current.CreatedAt
+	_ = s.updateTheaterProgress(theater.ID, "GENERATING", 95, "正在进行独立质量审核")
+	reviewer, reviewErr := productionReviewer[theaterProductionReviewer](s.generator)
+	if reviewErr == nil {
+		theater.ProductionApproval, reviewErr = reviewer.ReviewTheater(ctx, theater)
+	} else {
+		hash, _ := contentquality.TheaterContentHash(theater)
+		theater.ProductionApproval = inconclusiveApproval(contentquality.TheaterRubricVersion, hash, reviewErr.Error())
+	}
+	if reviewErr == nil {
+		reviewErr = ensureTheaterProductionApproved(theater)
+	}
+	if reviewErr != nil {
+		log.Printf("theater production review failed theater_id=%s err=%v", theater.ID, reviewErr)
+		theater.Status = "FAILED"
+		theater.GenerationProgress = 100
+		theater.GenerationMessage = "内容未通过独立质量审核，已隔离且不会用于练习或评分"
+		if _, err = s.store.SaveTheater(theater); err != nil {
+			log.Printf("persist rejected theater failed theater_id=%s err=%v", theater.ID, err)
+		}
+		s.RefundAIConfidence(theater.UserID, AICreditActionTheaterGeneration, theater.ID, aiCreditAmount(AICreditActionTheaterGeneration))
+		return
+	}
 	if _, err := s.store.SaveTheater(theater); err != nil {
 		log.Printf("persist ready theater failed theater_id=%s err=%v", theater.ID, err)
+		s.RefundAIConfidence(theater.UserID, AICreditActionTheaterGeneration, theater.ID, aiCreditAmount(AICreditActionTheaterGeneration))
 	}
+}
+
+func theaterGenerationCompletionMessage(audioSuccessCount int, dialogueCount int) string {
+	if dialogueCount <= 0 || audioSuccessCount >= dialogueCount {
+		return "生成完成"
+	}
+	if audioSuccessCount <= 0 {
+		return "文本生成完成，语音生成失败，请检查 TTS 配置"
+	}
+	return fmt.Sprintf("文本生成完成，部分语音生成失败（%d/%d）", audioSuccessCount, dialogueCount)
+}
+
+func (s *Service) updateTheaterProgress(theaterID string, status string, progress int, message string) error {
+	theater, err := s.store.GetTheater(theaterID)
+	if err != nil {
+		return err
+	}
+	theater.Status = status
+	theater.GenerationProgress = max(0, min(100, progress))
+	theater.GenerationMessage = message
+	_, err = s.store.SaveTheater(theater)
+	return err
 }
 
 func (s *Service) markTheaterGenerationFailed(theater domain.Theater, reason error) {
 	theater.Status = "FAILED"
+	theater.GenerationProgress = 0
+	theater.GenerationMessage = "生成失败，请稍后重试"
 	current, err := s.store.GetTheater(theater.ID)
 	if err != nil {
 		log.Printf("skip failed theater persist theater_id=%s err=%v", theater.ID, err)
@@ -698,165 +1914,6 @@ func (s *Service) markTheaterGenerationFailed(theater domain.Theater, reason err
 	if _, err := s.store.SaveTheater(theater); err != nil {
 		log.Printf("persist failed theater status failed theater_id=%s reason=%v err=%v", theater.ID, reason, err)
 	}
-}
-
-func (s *Service) synthesizeAudio(ctx context.Context, text string, language string, voice string, scope string, ownerID string) (string, error) {
-	if s.tts == nil {
-		return "", errors.New("tts synthesizer is nil")
-	}
-	if s.ttsSem != nil {
-		select {
-		case s.ttsSem <- struct{}{}:
-			defer func() { <-s.ttsSem }()
-		case <-ctx.Done():
-			return "", ctx.Err()
-		}
-	}
-	audioURL, err := s.tts.Synthesize(ctx, text, language, voice)
-	if err != nil {
-		return "", err
-	}
-	return s.materializeAudioURL(audioURL, scope, ownerID)
-}
-
-func (s *Service) materializeAudioURL(rawURL string, scope string, ownerID string) (string, error) {
-	clean := strings.TrimSpace(rawURL)
-	if clean == "" || !strings.HasPrefix(strings.ToLower(clean), "data:audio/") {
-		return clean, nil
-	}
-	payload, mime, err := decodeAudioDataURL(clean)
-	if err != nil {
-		return "", err
-	}
-	sum := sha256.Sum256(payload)
-	hash := hex.EncodeToString(sum[:])
-	ext := audioExtensionForMIME(mime)
-	cleanScope := safeMediaPathPart(scope, "tts")
-	cleanOwner := safeMediaPathPart(ownerID, "general")
-	dir := filepath.Join(s.mediaDir, "tts", cleanScope, cleanOwner)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return "", err
-	}
-	name := hash + ext
-	path := filepath.Join(dir, name)
-	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
-		if err := os.WriteFile(path, payload, 0o644); err != nil {
-			return "", err
-		}
-	} else if err != nil {
-		return "", err
-	}
-	return "/media/tts/" + cleanScope + "/" + cleanOwner + "/" + name, nil
-}
-
-func (s *Service) migrateTheaterAudioDataURLs(theater domain.Theater) (domain.Theater, error) {
-	changed := false
-	for i := range theater.Dialogues {
-		materialized, err := s.materializeAudioURL(theater.Dialogues[i].AudioURL, "theater", theater.ID)
-		if err != nil {
-			return theater, err
-		}
-		if materialized != theater.Dialogues[i].AudioURL {
-			theater.Dialogues[i].AudioURL = materialized
-			changed = true
-		}
-	}
-	if !changed {
-		return theater, nil
-	}
-	saved, err := s.store.SaveTheater(theater)
-	if err != nil {
-		return theater, err
-	}
-	return saved, nil
-}
-
-func (s *Service) migrateReadingAudioDataURLs(material domain.ReadingMaterial) (domain.ReadingMaterial, error) {
-	changed := false
-	if material.AudioURL != "" {
-		materialized, err := s.materializeAudioURL(material.AudioURL, "reading", material.ID)
-		if err != nil {
-			return material, err
-		}
-		if materialized != material.AudioURL {
-			material.AudioURL = materialized
-			changed = true
-		}
-	}
-	for i := range material.AudioURLs {
-		materialized, err := s.materializeAudioURL(material.AudioURLs[i], "reading", material.ID)
-		if err != nil {
-			return material, err
-		}
-		if materialized != material.AudioURLs[i] {
-			material.AudioURLs[i] = materialized
-			changed = true
-		}
-	}
-	if !changed {
-		return material, nil
-	}
-	saved, err := s.store.SaveReadingMaterial(material)
-	if err != nil {
-		return material, err
-	}
-	return saved, nil
-}
-
-func decodeAudioDataURL(value string) ([]byte, string, error) {
-	meta, encoded, ok := strings.Cut(strings.TrimSpace(value), ",")
-	if !ok {
-		return nil, "", errors.New("invalid audio data url")
-	}
-	meta = strings.TrimSpace(meta)
-	if !strings.HasPrefix(strings.ToLower(meta), "data:audio/") || !strings.Contains(strings.ToLower(meta), ";base64") {
-		return nil, "", errors.New("unsupported audio data url")
-	}
-	mime := strings.TrimPrefix(strings.Split(meta, ";")[0], "data:")
-	payload, err := base64.StdEncoding.DecodeString(strings.TrimSpace(encoded))
-	if err != nil {
-		return nil, "", err
-	}
-	if len(payload) == 0 {
-		return nil, "", errors.New("empty audio data payload")
-	}
-	return payload, mime, nil
-}
-
-func audioExtensionForMIME(mime string) string {
-	switch strings.ToLower(strings.TrimSpace(mime)) {
-	case "audio/mpeg", "audio/mp3":
-		return ".mp3"
-	case "audio/ogg", "audio/opus":
-		return ".ogg"
-	case "audio/wav", "audio/x-wav", "audio/wave":
-		return ".wav"
-	default:
-		return ".bin"
-	}
-}
-
-func safeMediaPathPart(value string, fallback string) string {
-	clean := strings.ToLower(strings.TrimSpace(value))
-	if clean == "" {
-		clean = fallback
-	}
-	var b strings.Builder
-	for _, r := range clean {
-		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
-			b.WriteRune(r)
-		} else {
-			b.WriteByte('-')
-		}
-	}
-	result := strings.Trim(b.String(), "-")
-	if result == "" {
-		return fallback
-	}
-	if len(result) > 80 {
-		return result[:80]
-	}
-	return result
 }
 
 func prepareTheaterTopic(language string, topic string) string {
@@ -871,13 +1928,48 @@ func prepareTheaterTopic(language string, topic string) string {
 	return converted + "；请先把这个主题落成一个香港生活中的具体情境，再生成真实对话。"
 }
 
-func selectDialogueVoicePair(topic string) [2]string {
+func buildDialogueTTSContext(topic string, dialogues []domain.Dialogue, index int) string {
+	if index < 0 || index >= len(dialogues) {
+		return ""
+	}
+	parts := make([]string, 0, 3)
+	if cleanTopic := strings.TrimSpace(topic); cleanTopic != "" {
+		parts = append(parts, "場景係"+simplifiedToTraditionalHK(cleanTopic))
+	}
+	currentSpeaker := contentquality.NormalizeSpeakerLabel(dialogues[index].Speaker)
+	if currentSpeaker != "" {
+		parts = append(parts, "而家由"+currentSpeaker+"回應")
+	}
+	if index > 0 {
+		previousSpeaker := contentquality.NormalizeSpeakerLabel(dialogues[index-1].Speaker)
+		previousText := contentquality.NormalizeCantoneseSpeechText(dialogues[index-1].Text)
+		if previousText != "" {
+			if previousSpeaker != "" {
+				parts = append(parts, "上一句係"+previousSpeaker+"話：「"+previousText+"」")
+			} else {
+				parts = append(parts, "上一句係：「"+previousText+"」")
+			}
+		}
+	}
+	return strings.Join(parts, "；")
+}
+
+func selectDialogueVoicePair(theaterID string, topic string) [2]string {
 	pairs := [][2]string{
 		{"甜美女生", "播音男生"},
 		{"御姐音色", "沉稳大叔"},
 		{"温柔女生", "播音男生"},
+		{"清新少女", "活力少年"},
+		{"知性姐姐", "电台暖男"},
+		{"港风店员", "冷静导师"},
+		{"俏皮同学", "沉稳大叔"},
+		{"温柔女生", "活力少年"},
+		{"甜美女生", "电台暖男"},
+		{"御姐音色", "冷静导师"},
+		{"清新少女", "播音男生"},
+		{"知性姐姐", "港风店员"},
 	}
-	clean := strings.TrimSpace(topic)
+	clean := strings.TrimSpace(theaterID) + ":" + strings.TrimSpace(topic)
 	if clean == "" {
 		return pairs[0]
 	}
@@ -886,6 +1978,283 @@ func selectDialogueVoicePair(topic string) [2]string {
 		sum += int(r)
 	}
 	return pairs[sum%len(pairs)]
+}
+
+type dialogueVoiceGender uint8
+
+const (
+	dialogueVoiceGenderUnknown dialogueVoiceGender = iota
+	dialogueVoiceGenderFemale
+	dialogueVoiceGenderMale
+)
+
+var femaleAutomaticVoiceStyles = []string{"温柔女生", "甜美女生", "御姐音色", "清新少女", "知性姐姐", "港风店员"}
+var maleAutomaticVoiceStyles = []string{"播音男生", "沉稳大叔", "活力少年", "电台暖男", "冷静导师"}
+var allAutomaticVoiceStyles = []string{
+	"温柔女生", "甜美女生", "播音男生", "沉稳大叔", "御姐音色", "清新少女",
+	"知性姐姐", "活力少年", "港风店员", "电台暖男", "冷静导师", "俏皮同学",
+}
+
+var femaleSpeakerMarkers = []string{
+	"女店員", "女店员", "女侍應", "女侍应", "女顧客", "女顾客", "女同事", "女職員", "女职员", "女學生", "女学生",
+	"小姐", "女士", "太太", "姑娘", "姐姐", "家姐", "阿姐", "梁姐", "姐", "妹妹", "阿妹", "阿姨", "婆婆", "媽媽", "妈妈", "媽咪", "女仔", "女生", "女聲", "女声", "女性",
+	"阿欣", "阿晴", "阿婷", "阿敏", "阿慧", "阿雯", "阿琪", "阿玲", "阿珊",
+	"female", "woman", "girl", "lady", "miss", "mrs", "ms.",
+}
+
+var maleSpeakerMarkers = []string{
+	"男店員", "男店员", "男侍應", "男侍应", "男顧客", "男顾客", "男同事", "男職員", "男职员", "男學生", "男学生",
+	"先生", "哥哥", "阿哥", "哥", "弟弟", "叔叔", "大叔", "伯伯", "爸爸", "父親", "父亲", "男仔", "男生", "男聲", "男声", "男性", "阿sir",
+	"阿明", "阿朗", "阿俊", "阿豪", "阿強", "阿强", "阿傑", "阿杰", "阿峰", "阿浩",
+	"male", "man", "boy", "gentleman", "mister", "mr.",
+}
+
+var femaleVocativeMarkers = []string{"小姐", "女士", "太太", "姑娘", "姐姐", "阿姐", "妹妹", "阿妹", "阿姨", "婆婆", "靚女", "美女"}
+var maleVocativeMarkers = []string{"先生", "哥哥", "阿哥", "弟弟", "叔叔", "大叔", "伯伯", "靚仔", "阿sir", "sir"}
+
+// assignDialogueVoiceStyles assigns a stable timbre to each speaker, instead
+// of alternating by dialogue index. This keeps a character consistent across
+// its lines and makes the first two distinct speakers audibly distinct.
+func assignDialogueVoiceStyles(dialogues []domain.Dialogue, voicePair [2]string, voiceProfiles []domain.VoiceProfile) []string {
+	styles := make([]string, len(dialogues))
+	styleBySpeaker := make(map[string]string)
+	profileBySpeaker := make(map[string]domain.VoiceProfile)
+	usedStyles := make(map[string]bool)
+	usedProfiles := make(map[string]bool)
+	genderBySpeaker := inferDialogueSpeakerGenders(dialogues)
+	nextStyle := 0
+	nextProfile := 0
+
+	for index, dialogue := range dialogues {
+		speaker := dialogueSpeakerKey(dialogue, index)
+		gender := genderBySpeaker[speaker]
+		if len(voiceProfiles) > 0 {
+			profile, assigned := profileBySpeaker[speaker]
+			if !assigned {
+				profile = selectVoiceProfileForGender(voiceProfiles, gender, usedProfiles, nextProfile)
+				profileBySpeaker[speaker] = profile
+				usedProfiles[voiceProfileAssignmentKey(profile)] = true
+				nextProfile++
+			}
+			styles[index] = profile.PreviewAudioURL
+			continue
+		}
+
+		style, assigned := styleBySpeaker[speaker]
+		if !assigned {
+			style = selectAutomaticVoiceStyle(speaker, gender, voicePair, usedStyles, nextStyle)
+			styleBySpeaker[speaker] = style
+			usedStyles[style] = true
+			nextStyle++
+		}
+		styles[index] = style
+	}
+	return styles
+}
+
+func dialogueSpeakerKey(dialogue domain.Dialogue, index int) string {
+	speaker := strings.ToLower(contentquality.NormalizeSpeakerLabel(dialogue.Speaker))
+	if speaker == "" {
+		return fmt.Sprintf("dialogue-%d", index)
+	}
+	return speaker
+}
+
+func inferDialogueSpeakerGenders(dialogues []domain.Dialogue) map[string]dialogueVoiceGender {
+	genders := make(map[string]dialogueVoiceGender)
+	for index, dialogue := range dialogues {
+		speaker := dialogueSpeakerKey(dialogue, index)
+		if explicit := dialogueVoiceGenderFromMetadata(dialogue.Gender); explicit != dialogueVoiceGenderUnknown {
+			genders[speaker] = explicit
+			continue
+		}
+		if genders[speaker] == dialogueVoiceGenderUnknown {
+			genders[speaker] = inferVoiceGender(dialogue.Speaker, femaleSpeakerMarkers, maleSpeakerMarkers)
+		}
+	}
+	for index, dialogue := range dialogues {
+		addressedGender := inferVoiceGender(dialogue.Text, femaleVocativeMarkers, maleVocativeMarkers)
+		if addressedGender == dialogueVoiceGenderUnknown {
+			continue
+		}
+		target := adjacentDifferentSpeaker(dialogues, index)
+		if target != "" && genders[target] == dialogueVoiceGenderUnknown {
+			genders[target] = addressedGender
+		}
+	}
+	return genders
+}
+
+func dialogueVoiceGenderFromMetadata(value string) dialogueVoiceGender {
+	switch strings.ToUpper(strings.TrimSpace(value)) {
+	case "FEMALE", "F", "WOMAN", "GIRL", "女", "女性", "女聲", "女声":
+		return dialogueVoiceGenderFemale
+	case "MALE", "M", "MAN", "BOY", "男", "男性", "男聲", "男声":
+		return dialogueVoiceGenderMale
+	default:
+		return dialogueVoiceGenderUnknown
+	}
+}
+
+func adjacentDifferentSpeaker(dialogues []domain.Dialogue, index int) string {
+	current := dialogueSpeakerKey(dialogues[index], index)
+	for next := index + 1; next < len(dialogues); next++ {
+		candidate := dialogueSpeakerKey(dialogues[next], next)
+		if candidate != current {
+			return candidate
+		}
+	}
+	for previous := index - 1; previous >= 0; previous-- {
+		candidate := dialogueSpeakerKey(dialogues[previous], previous)
+		if candidate != current {
+			return candidate
+		}
+	}
+	return ""
+}
+
+func inferVoiceGender(text string, femaleMarkers []string, maleMarkers []string) dialogueVoiceGender {
+	clean := strings.ToLower(strings.TrimSpace(text))
+	if clean == "" {
+		return dialogueVoiceGenderUnknown
+	}
+	femaleHits := countVoiceGenderMarkers(clean, femaleMarkers)
+	maleHits := countVoiceGenderMarkers(clean, maleMarkers)
+	switch {
+	case femaleHits > maleHits:
+		return dialogueVoiceGenderFemale
+	case maleHits > femaleHits:
+		return dialogueVoiceGenderMale
+	default:
+		return dialogueVoiceGenderUnknown
+	}
+}
+
+func countVoiceGenderMarkers(text string, markers []string) int {
+	hits := 0
+	for _, marker := range markers {
+		if strings.Contains(text, strings.ToLower(marker)) {
+			hits++
+		}
+	}
+	return hits
+}
+
+func automaticVoiceStyleGender(style string) dialogueVoiceGender {
+	for _, candidate := range femaleAutomaticVoiceStyles {
+		if style == candidate {
+			return dialogueVoiceGenderFemale
+		}
+	}
+	for _, candidate := range maleAutomaticVoiceStyles {
+		if style == candidate {
+			return dialogueVoiceGenderMale
+		}
+	}
+	return dialogueVoiceGenderUnknown
+}
+
+func selectAutomaticVoiceStyle(speaker string, gender dialogueVoiceGender, pair [2]string, used map[string]bool, fallbackOffset int) string {
+	candidates := make([]string, 0, len(allAutomaticVoiceStyles)+len(pair))
+	if gender != dialogueVoiceGenderUnknown {
+		for _, style := range pair {
+			if automaticVoiceStyleGender(style) == gender {
+				candidates = appendVoiceStyleCandidate(candidates, style)
+			}
+		}
+		pool := femaleAutomaticVoiceStyles
+		if gender == dialogueVoiceGenderMale {
+			pool = maleAutomaticVoiceStyles
+		}
+		candidates = appendRotatedVoiceStyles(candidates, pool, stableVoiceIndex(speaker, len(pool)))
+	}
+	for offset := range pair {
+		candidates = appendVoiceStyleCandidate(candidates, pair[(fallbackOffset+offset)%len(pair)])
+	}
+	candidates = appendRotatedVoiceStyles(candidates, allAutomaticVoiceStyles, stableVoiceIndex(speaker, len(allAutomaticVoiceStyles)))
+	for _, style := range candidates {
+		if style != "" && !used[style] {
+			return style
+		}
+	}
+	for _, style := range candidates {
+		if style != "" {
+			return style
+		}
+	}
+	return "温柔女生"
+}
+
+func appendRotatedVoiceStyles(target []string, styles []string, start int) []string {
+	if len(styles) == 0 {
+		return target
+	}
+	for offset := range styles {
+		target = appendVoiceStyleCandidate(target, styles[(start+offset)%len(styles)])
+	}
+	return target
+}
+
+func appendVoiceStyleCandidate(target []string, style string) []string {
+	style = strings.TrimSpace(style)
+	if style == "" {
+		return target
+	}
+	for _, existing := range target {
+		if existing == style {
+			return target
+		}
+	}
+	return append(target, style)
+}
+
+func stableVoiceIndex(value string, size int) int {
+	if size <= 0 {
+		return 0
+	}
+	sum := 0
+	for _, char := range value {
+		sum += int(char)
+	}
+	return sum % size
+}
+
+func selectVoiceProfileForGender(profiles []domain.VoiceProfile, gender dialogueVoiceGender, used map[string]bool, start int) domain.VoiceProfile {
+	if len(profiles) == 0 {
+		return domain.VoiceProfile{}
+	}
+	find := func(requireGender bool, requireUnused bool) (domain.VoiceProfile, bool) {
+		for offset := range profiles {
+			profile := profiles[(start+offset)%len(profiles)]
+			if requireGender && inferVoiceGender(profile.Name+" "+profile.Prompt, femaleSpeakerMarkers, maleSpeakerMarkers) != gender {
+				continue
+			}
+			if requireUnused && used[voiceProfileAssignmentKey(profile)] {
+				continue
+			}
+			return profile, true
+		}
+		return domain.VoiceProfile{}, false
+	}
+	if gender != dialogueVoiceGenderUnknown {
+		if profile, ok := find(true, true); ok {
+			return profile
+		}
+		if profile, ok := find(true, false); ok {
+			return profile
+		}
+	}
+	if profile, ok := find(false, true); ok {
+		return profile
+	}
+	return profiles[start%len(profiles)]
+}
+
+func voiceProfileAssignmentKey(profile domain.VoiceProfile) string {
+	if id := strings.TrimSpace(profile.ID); id != "" {
+		return id
+	}
+	return strings.TrimSpace(profile.Name) + ":" + strings.TrimSpace(profile.PreviewAudioURL)
 }
 
 func completeQuizSet(language string, topic string, generated []domain.QuizQuestion, requiredQuiz int) []domain.QuizQuestion {
@@ -954,6 +2323,7 @@ func simplifiedToTraditionalHK(input string) string {
 		"习", "習",
 		"学", "學",
 		"场", "場",
+		"厅", "廳",
 		"气", "氣",
 		"时", "時",
 		"为", "為",
@@ -966,12 +2336,129 @@ func simplifiedToTraditionalHK(input string) string {
 	return replacer.Replace(strings.TrimSpace(input))
 }
 
-func (s *Service) Theater(id string) (domain.Theater, error) {
+func (s *Service) Theater(userID string, id string) (domain.Theater, error) {
 	theater, err := s.store.GetTheater(id)
 	if err != nil {
 		return domain.Theater{}, err
 	}
+	if strings.TrimSpace(userID) == "" || theater.UserID != userID {
+		return domain.Theater{}, errors.New("剧场不存在或无权访问")
+	}
+	if err = ensureTheaterProductionApproved(theater); err != nil {
+		if s.isDemoAccount(userID) && approvalIsDemoOnly(theater.ProductionApproval) {
+			return s.migrateTheaterAudioDataURLs(theater)
+		}
+		return redactTheaterForQuality(theater), nil
+	}
 	return s.migrateTheaterAudioDataURLs(theater)
+}
+
+func (s *Service) materializeAudioURL(rawURL string, scope string, ownerID string) (string, error) {
+	clean := strings.TrimSpace(rawURL)
+	if clean == "" || !strings.HasPrefix(strings.ToLower(clean), "data:audio/") {
+		return clean, nil
+	}
+	payload, mime, err := decodeAudioDataURL(clean)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(payload)
+	hash := hex.EncodeToString(sum[:])
+	ext := audioExtensionForMIME(mime)
+	cleanScope := safeMediaPathPart(scope, "tts")
+	cleanOwner := safeMediaPathPart(ownerID, "general")
+	dir := filepath.Join(s.mediaDir, "tts", cleanScope, cleanOwner)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", err
+	}
+	name := hash + ext
+	path := filepath.Join(dir, name)
+	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+		if err := os.WriteFile(path, payload, 0o644); err != nil {
+			return "", err
+		}
+	} else if err != nil {
+		return "", err
+	}
+	return "/media/tts/" + cleanScope + "/" + cleanOwner + "/" + name, nil
+}
+
+func decodeAudioDataURL(value string) ([]byte, string, error) {
+	meta, encoded, ok := strings.Cut(strings.TrimSpace(value), ",")
+	if !ok {
+		return nil, "", errors.New("invalid audio data url")
+	}
+	meta = strings.TrimSpace(meta)
+	if !strings.HasPrefix(strings.ToLower(meta), "data:audio/") || !strings.Contains(strings.ToLower(meta), ";base64") {
+		return nil, "", errors.New("unsupported audio data url")
+	}
+	mime := strings.TrimPrefix(strings.Split(meta, ";")[0], "data:")
+	payload, err := base64.StdEncoding.DecodeString(strings.TrimSpace(encoded))
+	if err != nil {
+		return nil, "", err
+	}
+	if len(payload) == 0 {
+		return nil, "", errors.New("empty audio data payload")
+	}
+	return payload, mime, nil
+}
+
+func audioExtensionForMIME(mime string) string {
+	switch strings.ToLower(strings.TrimSpace(mime)) {
+	case "audio/mpeg", "audio/mp3":
+		return ".mp3"
+	case "audio/ogg", "audio/opus":
+		return ".ogg"
+	case "audio/wav", "audio/x-wav", "audio/wave":
+		return ".wav"
+	default:
+		return ".bin"
+	}
+}
+
+func safeMediaPathPart(value string, fallback string) string {
+	clean := strings.ToLower(strings.TrimSpace(value))
+	if clean == "" {
+		clean = fallback
+	}
+	var b strings.Builder
+	for _, r := range clean {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('-')
+		}
+	}
+	result := strings.Trim(b.String(), "-")
+	if result == "" {
+		return fallback
+	}
+	if len(result) > 80 {
+		return result[:80]
+	}
+	return result
+}
+
+func (s *Service) migrateTheaterAudioDataURLs(theater domain.Theater) (domain.Theater, error) {
+	changed := false
+	for i := range theater.Dialogues {
+		materialized, err := s.materializeAudioURL(theater.Dialogues[i].AudioURL, "theater", theater.ID)
+		if err != nil {
+			return theater, err
+		}
+		if materialized != theater.Dialogues[i].AudioURL {
+			theater.Dialogues[i].AudioURL = materialized
+			changed = true
+		}
+	}
+	if !changed {
+		return theater, nil
+	}
+	saved, err := s.store.SaveTheater(theater)
+	if err != nil {
+		return theater, err
+	}
+	return saved, nil
 }
 
 func (s *Service) SharedTheater(shareCode string) (domain.Theater, error) {
@@ -983,15 +2470,29 @@ func (s *Service) SharedTheater(shareCode string) (domain.Theater, error) {
 	if err != nil {
 		return domain.Theater{}, err
 	}
+	if err = ensureTheaterProductionApproved(theater); err != nil {
+		return domain.Theater{}, productionGateError("剧场", err)
+	}
 	return s.migrateTheaterAudioDataURLs(theater)
 }
 
 func (s *Service) MyTheaters(userID string, language string, status string, favorite *bool) ([]domain.Theater, error) {
+	if s.isDemoAccount(userID) {
+		if err := s.EnsureDemoFixtures(); err != nil {
+			log.Printf("demo theater fixtures unavailable user_id=%s err=%v", userID, err)
+		}
+	}
 	items, err := s.store.ListTheatersByUser(userID, language, status, favorite)
 	if err != nil {
 		return nil, err
 	}
 	for i := range items {
+		if approvalErr := ensureTheaterProductionApproved(items[i]); approvalErr != nil {
+			if !(s.isDemoAccount(userID) && approvalIsDemoOnly(items[i].ProductionApproval)) {
+				items[i] = redactTheaterForQuality(items[i])
+			}
+			continue
+		}
 		migrated, migrateErr := s.migrateTheaterAudioDataURLs(items[i])
 		if migrateErr != nil {
 			log.Printf("theater audio data migration failed theater_id=%s err=%v", items[i].ID, migrateErr)
@@ -1013,6 +2514,9 @@ func (s *Service) ShareTheater(userID string, theaterID string) (string, error) 
 	}
 	if theater.UserID != userID {
 		return "", errors.New("theater not found")
+	}
+	if err = ensureTheaterProductionApproved(theater); err != nil {
+		return "", productionGateError("剧场", err)
 	}
 	existing := strings.TrimSpace(theater.ShareCode)
 	if existing != "" {
@@ -1037,6 +2541,12 @@ func (s *Service) SubmitAnswers(userID string, theaterID string, answers []strin
 	if err = ensureTheaterReady(theater); err != nil {
 		return domain.PracticeResult{}, err
 	}
+	if theater.UserID != userID {
+		return domain.PracticeResult{}, errors.New("剧场不存在或无权访问")
+	}
+	if err = ensureTheaterProductionApproved(theater); err != nil {
+		return domain.PracticeResult{}, productionGateError("剧场", err)
+	}
 	quiz := theater.QuizQuestions
 	total := len(quiz)
 	if total == 0 {
@@ -1053,8 +2563,8 @@ func (s *Service) SubmitAnswers(userID string, theaterID string, answers []strin
 		}
 	}
 	score := (correct * 100) / total
-	xp := calculatePracticeXP(score)
-	if err = s.store.AddUserXP(userID, xp); err != nil {
+	xp, err := s.awardLearningXP(userID, "THEATER_PRACTICE", theaterID, score)
+	if err != nil {
 		return domain.PracticeResult{}, err
 	}
 	feedback := buildPracticeFeedback(correct, total, score)
@@ -1075,6 +2585,9 @@ func (s *Service) SubmitReadingAnswers(userID string, materialID string, answers
 	if err != nil {
 		return domain.PracticeResult{}, err
 	}
+	if err = ensureReadingProductionApproved(material); err != nil {
+		return domain.PracticeResult{}, productionGateError("阅读材料", err)
+	}
 	questions := material.Questions
 	total := len(questions)
 	if total == 0 {
@@ -1093,8 +2606,8 @@ func (s *Service) SubmitReadingAnswers(userID string, materialID string, answers
 	}
 
 	score := (correct * 100) / total
-	xp := calculatePracticeXP(score)
-	if err = s.store.AddUserXP(userID, xp); err != nil {
+	xp, err := s.awardLearningXP(userID, "READING_PRACTICE", materialID, score)
+	if err != nil {
 		return domain.PracticeResult{}, err
 	}
 	if err = s.store.SaveReadingPracticeRecord(userID, materialID, score, answers, xp); err != nil {
@@ -1108,14 +2621,6 @@ func (s *Service) SubmitReadingAnswers(userID string, materialID string, answers
 		CorrectCount: correct,
 		TotalCount:   total,
 	}, nil
-}
-
-func calculatePracticeXP(score int) int {
-	xp := score / 2
-	if xp < 1 && score > 0 {
-		return 1
-	}
-	return xp
 }
 
 func buildPracticeFeedback(correct int, total int, score int) string {
@@ -1167,12 +2672,25 @@ func (s *Service) ListContentSources(exam string, category string) ([]domain.Con
 }
 
 func (s *Service) GenerateReadingMaterial(userID string, exam string, topic string, level string, sourceIDs []string) (domain.ReadingMaterial, error) {
-	exam = strings.TrimSpace(strings.ToUpper(exam))
-	level = strings.TrimSpace(level)
+	return s.GenerateReadingMaterialWithInput(userID, domain.ReadingGenerationInput{
+		Exam: exam, Topic: topic, Level: level, SourceIDs: sourceIDs,
+	})
+}
+
+func (s *Service) GenerateReadingMaterialWithInput(userID string, input domain.ReadingGenerationInput) (domain.ReadingMaterial, error) {
+	if s.isDemoAccount(userID) {
+		return s.generateDemoReading(userID, input)
+	}
+	if err := s.rejectDemoAccountAI(userID); err != nil {
+		return domain.ReadingMaterial{}, err
+	}
+	exam := strings.TrimSpace(strings.ToUpper(input.Exam))
+	topic := strings.TrimSpace(input.Topic)
+	level := strings.TrimSpace(input.Level)
 	if exam == "" {
 		exam = "IELTS"
 	}
-	if strings.TrimSpace(topic) == "" {
+	if topic == "" {
 		return domain.ReadingMaterial{}, errors.New("topic is required")
 	}
 	if level == "" {
@@ -1182,118 +2700,221 @@ func (s *Service) GenerateReadingMaterial(userID string, exam string, topic stri
 			level = "upper-intermediate"
 		}
 	}
+	// IELTS 页面历史上统一传 upper-intermediate；7.0+ 的正式目标应由
+	// Band 驱动，避免生成器和独立审核收到互相矛盾的难度标签。
+	if exam == "IELTS" && input.Band >= 7.0 && strings.EqualFold(level, "upper-intermediate") {
+		level = "advanced"
+	}
+	metadata := ielts.NormalizeReadingMetadata(exam, topic, level, ielts.ReadingMetadata{
+		Band: input.Band, Stage: input.Stage, Section: input.Section, SkillFocus: input.SkillFocus,
+		QuestionType: input.QuestionType, ScenarioFamily: input.ScenarioFamily,
+	})
 
-	language := "ENGLISH"
-	metadata := ielts.ReadingMetadataFromTopic(exam, topic, level)
-	difficulty := metadata.Band
-
-	// Reading generation should not pollute theater library.
-	quizCount := 5
-	generationTopic := readingGenerationTopic(exam, topic, metadata)
-	var generated []domain.Dialogue
-	var q []domain.QuizQuestion
-	if s.generator == nil {
-		return domain.ReadingMaterial{}, errors.New("reading content generator is not configured")
-	} else {
-		var err error
-		generated, q, err = s.generator.Generate(context.Background(), language, generationTopic, difficulty, "APPRECIATION")
-		if err != nil {
-			return domain.ReadingMaterial{}, fmt.Errorf("reading ai generation failed: %w", err)
-		}
+	material := domain.ReadingMaterial{
+		ID:                 uuid.NewString(),
+		UserID:             userID,
+		Exam:               exam,
+		Language:           "ENGLISH",
+		Level:              level,
+		Topic:              topic,
+		Band:               metadata.Band,
+		Stage:              metadata.Stage,
+		Section:            metadata.Section,
+		SkillFocus:         metadata.SkillFocus,
+		QuestionType:       metadata.QuestionType,
+		ScenarioFamily:     metadata.ScenarioFamily,
+		Title:              readingMaterialTitle(exam, topic, metadata),
+		SourceIDs:          input.SourceIDs,
+		GenerationNote:     "任务已创建，正在后台生成阅读材料。",
+		AudioStatus:        "PENDING",
+		Status:             "GENERATING",
+		GenerationProgress: 5,
+		GenerationMessage:  "任务已排队",
+		ProductionApproval: contentquality.PendingApproval(),
+		CreatedAt:          time.Now(),
 	}
-	if len(generated) == 0 {
-		return domain.ReadingMaterial{}, errors.New("reading generation returned no passage segments")
-	}
-	if len(q) < quizCount {
-		return domain.ReadingMaterial{}, fmt.Errorf("reading generation returned too few quiz questions: got %d want %d", len(q), quizCount)
-	}
-	if len(q) > quizCount {
-		q = q[:quizCount]
-	}
-	generated = normalizeGeneratedDialoguesForDelivery(language, generated)
-	q = normalizeGeneratedQuizForDelivery(language, q)
-
-	passageParts := make([]string, 0, len(generated))
-	for _, d := range generated {
-		line := strings.TrimSpace(d.Text)
-		if line != "" {
-			passageParts = append(passageParts, line)
-		}
-	}
-	passage := strings.Join(passageParts, "\n")
-	if strings.TrimSpace(passage) == "" {
-		return domain.ReadingMaterial{}, errors.New("reading generation returned empty normalized passage")
-	}
-	lengthLimits := ielts.ReadingLengthLimitsFromMetadata(exam, topic, metadata)
-	if err := validateReadingMaterialText(passage, q, lengthLimits.MinWords, lengthLimits.MinSegments); err != nil {
+	release, err := s.reserveAIRequest(userID)
+	if err != nil {
 		return domain.ReadingMaterial{}, err
 	}
-	vocabSet := map[string]struct{}{}
+	if err := s.ConsumeAIConfidence(userID, AICreditActionReadingGeneration, material.ID, aiCreditAmount(AICreditActionReadingGeneration)); err != nil {
+		release()
+		return domain.ReadingMaterial{}, err
+	}
+
+	saved, err := s.store.SaveReadingMaterial(material)
+	if err != nil {
+		release()
+		s.RefundAIConfidence(userID, AICreditActionReadingGeneration, material.ID, aiCreditAmount(AICreditActionReadingGeneration))
+		return domain.ReadingMaterial{}, err
+	}
+	s.cacheReadingMaterial(saved)
+	if !s.tasks.enqueue(func(ctx context.Context) {
+		defer release()
+		s.generateReadingAsync(ctx, saved)
+	}) {
+		release()
+		s.RefundAIConfidence(userID, AICreditActionReadingGeneration, saved.ID, aiCreditAmount(AICreditActionReadingGeneration))
+		_ = s.updateReadingProgress(saved.ID, userID, "FAILED", 0, "后台任务队列繁忙，请稍后重试")
+		return s.store.GetReadingMaterial(saved.ID, userID)
+	}
+
+	s.trackFeature("READING_GENERATION_REQUESTED")
+	return saved, nil
+}
+
+func (s *Service) generateReadingAsync(ctx context.Context, material domain.ReadingMaterial) {
+	_ = s.updateReadingProgress(material.ID, material.UserID, "GENERATING", 15, "正在生成阅读文本")
+	difficulty := material.Band
+	if difficulty <= 0 {
+		difficulty = 6.5
+		if material.Exam == "CET" {
+			difficulty = 5.5
+		}
+	}
+	request := domain.ReadingGenerationRequest{
+		Exam: material.Exam, Language: material.Language, Topic: material.Topic, Level: material.Level,
+		Band: material.Band, Stage: material.Stage, Section: material.Section, SkillFocus: material.SkillFocus,
+		QuestionType: material.QuestionType, ScenarioFamily: material.ScenarioFamily,
+	}
+	var questions []domain.QuizQuestion
+	var passage string
+	var vocabulary []string
+	var approval domain.ProductionApproval
+	var err error
+	reviewer, reviewerErr := productionReviewer[readingProductionReviewer](s.generator)
+	if reviewerErr != nil {
+		log.Printf("reading production reviewer unavailable material_id=%s err=%v", material.ID, reviewerErr)
+		s.RefundAIConfidence(material.UserID, AICreditActionReadingGeneration, material.ID, aiCreditAmount(AICreditActionReadingGeneration))
+		_ = s.updateReadingProgress(material.ID, material.UserID, "FAILED", 0, "阅读质量审核服务暂时不可用，请稍后重试")
+		return
+	}
+	const maxReadingProductionAttempts = 3
+	approved := false
+	for attempt := 1; attempt <= maxReadingProductionAttempts; attempt++ {
+		_ = s.updateReadingProgress(material.ID, material.UserID, "GENERATING", 15+(attempt-1)*10, fmt.Sprintf("正在生成并审核阅读文本 %d/%d", attempt, maxReadingProductionAttempts))
+		var generated []domain.Dialogue
+		if generator, ok := s.generator.(ReadingGenerator); ok {
+			generated, questions, err = generator.GenerateReading(ctx, request)
+		} else {
+			generated, questions, err = s.generator.Generate(ctx, material.Language, readingGenerationTopic(material.Exam, material.Topic, ielts.ReadingMetadata{
+				Band: material.Band, Stage: material.Stage, Section: material.Section, SkillFocus: material.SkillFocus,
+				QuestionType: material.QuestionType, ScenarioFamily: material.ScenarioFamily,
+			}), difficulty, "APPRECIATION")
+		}
+		if err != nil || len(generated) == 0 || len(questions) < 5 {
+			if err == nil {
+				err = errors.New("reading generation returned insufficient content")
+			}
+			break
+		}
+		if len(questions) > 5 {
+			questions = questions[:5]
+		}
+		passageParts := make([]string, 0, len(generated))
+		for _, dialogue := range generated {
+			if line := strings.TrimSpace(dialogue.Text); line != "" {
+				passageParts = append(passageParts, line)
+			}
+		}
+		passage = strings.Join(passageParts, "\n")
+		if strings.TrimSpace(passage) == "" {
+			err = errors.New("reading generation returned an empty passage")
+			break
+		}
+		vocabulary = extractReadingVocabulary(passage)
+		candidate := material
+		candidate.Passage = passage
+		candidate.Vocabulary = vocabulary
+		candidate.Questions = questions
+		approval, err = reviewer.ReviewReading(ctx, candidate)
+		candidate.ProductionApproval = approval
+		if err == nil {
+			err = ensureReadingProductionApproved(candidate)
+		}
+		if err == nil {
+			approved = true
+			break
+		}
+		log.Printf("reading production review attempt failed material_id=%s attempt=%d/%d err=%v", material.ID, attempt, maxReadingProductionAttempts, err)
+		if !errors.Is(err, ai.ErrProductionReviewRejected) || attempt == maxReadingProductionAttempts {
+			break
+		}
+		feedback, _ := json.Marshal(struct {
+			Diagnostic string
+			Passage    string
+			Questions  []domain.QuizQuestion
+		}{err.Error(), passage, questions})
+		request.RevisionFeedback = string(feedback)
+	}
+	if !approved {
+		log.Printf("reading generation failed material_id=%s err=%v", material.ID, err)
+		s.RefundAIConfidence(material.UserID, AICreditActionReadingGeneration, material.ID, aiCreditAmount(AICreditActionReadingGeneration))
+		_ = s.updateReadingMaterial(material.ID, material.UserID, func(current *domain.ReadingMaterial) {
+			current.Status = "FAILED"
+			current.GenerationProgress = 100
+			current.GenerationMessage = "阅读内容未通过独立质量审核，本次点数或使用次数已退回。记录编号：" + material.ID
+			if !errors.Is(err, ai.ErrProductionReviewRejected) {
+				current.GenerationMessage = "阅读生成或审核服务暂时不可用，尚未完成质量检验，本次点数或使用次数已退回。记录编号：" + material.ID
+			}
+			if strings.TrimSpace(approval.Status) != "" {
+				current.ProductionApproval = approval
+			}
+		})
+		return
+	}
+	_ = s.updateReadingProgress(material.ID, material.UserID, "GENERATING", 55, "正在分析词汇与语法")
+	analysis := domain.ReadingAnalysis{}
+	if analyzer, ok := s.generator.(ReadingAnalyzer); ok {
+		if aiResult, analysisErr := analyzer.AnalyzeReading(ctx, material.Exam, material.Topic, passage, vocabulary); analysisErr == nil {
+			analysis = normalizeReadingAnalysis(aiResult, vocabulary, material.Topic)
+		} else {
+			log.Printf("reading semantic analysis fallback material_id=%s err=%v", material.ID, analysisErr)
+		}
+	}
+	if len(analysis.VocabularyItems) == 0 {
+		analysis = normalizeReadingAnalysis(domain.ReadingAnalysis{}, vocabulary, material.Topic)
+	}
+	current, err := s.store.GetReadingMaterial(material.ID, material.UserID)
+	if err != nil {
+		return
+	}
+	current.Passage = passage
+	current.Vocabulary = vocabulary
+	current.Questions = questions
+	current.ProductionApproval = approval
+	current.VocabularyItems = analysis.VocabularyItems
+	current.AssociationSentences = analysis.AssociationSentences
+	current.GrammarInsights = analysis.GrammarInsights
+	current.GenerationNote = "文本已生成，正在合成音频。"
+	current.Status = "GENERATING"
+	current.GenerationProgress = 65
+	current.GenerationMessage = "正在合成音频"
+	if _, err = s.store.UpdateReadingMaterialExisting(current); err != nil {
+		return
+	}
+	s.cacheReadingMaterial(current)
+	s.generateReadingAudioWithContext(ctx, current)
+}
+
+func extractReadingVocabulary(passage string) []string {
+	seen := map[string]struct{}{}
 	vocabulary := make([]string, 0, 8)
 	for _, word := range strings.Fields(strings.ToLower(passage)) {
-		w := strings.Trim(word, ",.!?;:\"'()[]{}")
-		if len(w) < 6 {
+		word = strings.Trim(word, ",.!?;:\"'()[]{}")
+		if len(word) < 6 {
 			continue
 		}
-		if _, exists := vocabSet[w]; exists {
+		if _, exists := seen[word]; exists {
 			continue
 		}
-		vocabSet[w] = struct{}{}
-		vocabulary = append(vocabulary, w)
+		seen[word] = struct{}{}
+		vocabulary = append(vocabulary, word)
 		if len(vocabulary) >= 8 {
 			break
 		}
 	}
-
-	analysis := domain.ReadingAnalysis{}
-	if analyzer, ok := s.generator.(ReadingAnalyzer); ok {
-		aiResult, analysisErr := analyzer.AnalyzeReading(context.Background(), exam, topic, passage, vocabulary)
-		if analysisErr != nil {
-			log.Printf("reading semantic analysis failed, fallback to lightweight defaults err=%v", analysisErr)
-		} else {
-			analysis = normalizeReadingAnalysis(aiResult, vocabulary, topic)
-		}
-	}
-	if len(analysis.VocabularyItems) == 0 {
-		analysis = normalizeReadingAnalysis(domain.ReadingAnalysis{}, vocabulary, topic)
-	}
-
-	material := domain.ReadingMaterial{
-		ID:                   uuid.NewString(),
-		UserID:               userID,
-		Exam:                 exam,
-		Language:             language,
-		Level:                level,
-		Topic:                topic,
-		Band:                 metadata.Band,
-		Stage:                metadata.Stage,
-		Section:              metadata.Section,
-		SkillFocus:           metadata.SkillFocus,
-		QuestionType:         metadata.QuestionType,
-		ScenarioFamily:       metadata.ScenarioFamily,
-		Title:                readingMaterialTitle(exam, topic, metadata),
-		Passage:              passage,
-		Vocabulary:           vocabulary,
-		Questions:            q,
-		SourceIDs:            sourceIDs,
-		GenerationNote:       readingGenerationNote(false),
-		AudioStatus:          "PENDING",
-		VocabularyItems:      analysis.VocabularyItems,
-		AssociationSentences: analysis.AssociationSentences,
-		GrammarInsights:      analysis.GrammarInsights,
-		CreatedAt:            time.Now(),
-	}
-	ensureReadingMetadata(&material)
-
-	saved, err := s.store.SaveReadingMaterial(material)
-	if err != nil {
-		return domain.ReadingMaterial{}, err
-	}
-	s.cacheReadingMaterial(saved)
-
-	s.queueReadingAudioGeneration(saved.ID, saved.Passage, saved.Language)
-
-	return saved, nil
+	return vocabulary
 }
 
 func fallbackReadingGeneratedContent(exam string, topic string, quizCount int) ([]domain.Dialogue, []domain.QuizQuestion) {
@@ -1317,7 +2938,20 @@ func readingMaterialTitle(exam string, topic string, metadata ielts.ReadingMetad
 		cleanTopic = "Reading Practice"
 	}
 	cleanTopic = sentenceSubject(cleanTopic)
+	// 中文主题仍保留在元数据和生成请求中，英文练习标题不直接混入中文。
+	if containsHanText(cleanTopic) {
+		cleanTopic = "Academic Practice Passage"
+	}
 	return fmt.Sprintf("%s Reading Drill: %s", strings.TrimSpace(exam), cleanTopic)
+}
+
+func containsHanText(value string) bool {
+	for _, r := range value {
+		if unicode.Is(unicode.Han, r) {
+			return true
+		}
+	}
+	return false
 }
 
 func readingGenerationTopic(exam string, topic string, metadata ielts.ReadingMetadata) string {
@@ -1335,7 +2969,10 @@ func readingGenerationTopic(exam string, topic string, metadata ielts.ReadingMet
 		parts = append(parts, "["+metadata.QuestionType+"]")
 	}
 	if metadata.SkillFocus != "" {
-		parts = append(parts, "Focus: "+metadata.SkillFocus)
+		parts = append(parts, "[Focus: "+metadata.SkillFocus+"]")
+	}
+	if metadata.ScenarioFamily != "" {
+		parts = append(parts, "[Scenario: "+metadata.ScenarioFamily+"]")
 	}
 	cleanTopic := ielts.CleanTopic(topic)
 	if cleanTopic == "" {
@@ -1346,11 +2983,15 @@ func readingGenerationTopic(exam string, topic string, metadata ielts.ReadingMet
 }
 
 func normalizeGeneratedDialoguesForDelivery(language string, dialogues []domain.Dialogue) []domain.Dialogue {
-	if !strings.EqualFold(strings.TrimSpace(language), "ENGLISH") {
-		return dialogues
-	}
-	for i := range dialogues {
-		dialogues[i].Text = contentquality.NormalizeEnglishSpacing(dialogues[i].Text)
+	switch strings.ToUpper(strings.TrimSpace(language)) {
+	case "ENGLISH":
+		for i := range dialogues {
+			dialogues[i].Text = contentquality.NormalizeEnglishSpacing(dialogues[i].Text)
+		}
+	case "CANTONESE":
+		for i := range dialogues {
+			dialogues[i].Text = contentquality.NormalizeCantoneseSpeechText(dialogues[i].Text)
+		}
 	}
 	return dialogues
 }
@@ -1679,55 +3320,83 @@ var readingMeaningDict = map[string][]string{
 }
 
 func (s *Service) generateReadingAudio(materialID string, text string, language string) {
-	defer s.finishReadingAudioJob(materialID)
-	if s.tts == nil || strings.TrimSpace(text) == "" {
-		if err := s.updateReadingMaterial(materialID, "", func(m *domain.ReadingMaterial) {
+	material, err := s.store.GetReadingMaterial(materialID, "")
+	if err != nil {
+		material = domain.ReadingMaterial{ID: materialID, Passage: text, Language: language}
+	}
+	if strings.TrimSpace(material.Passage) == "" {
+		material.Passage = text
+	}
+	if strings.TrimSpace(material.Language) == "" {
+		material.Language = language
+	}
+	s.generateReadingAudioWithContext(context.Background(), material)
+}
+
+func (s *Service) generateReadingAudioWithContext(ctx context.Context, material domain.ReadingMaterial) {
+	if s.tts == nil || strings.TrimSpace(material.Passage) == "" {
+		if err := s.updateReadingMaterial(material.ID, material.UserID, func(m *domain.ReadingMaterial) {
 			m.AudioStatus = "FAILED"
+			m.Status = "READY"
+			m.GenerationProgress = 100
+			m.GenerationMessage = "文本生成完成，音频不可用"
 			m.GenerationNote = strings.TrimSpace(m.GenerationNote + " | audio generation unavailable")
 		}); err != nil {
-			log.Printf("reading audio fallback update failed material_id=%s err=%v", materialID, err)
+			log.Printf("reading audio fallback update failed material_id=%s err=%v", material.ID, err)
 		}
 		return
 	}
 
-	chunks := splitTextChunks(text, 420)
-	existing, existingErr := s.store.GetReadingMaterial(materialID, "")
-	if existingErr == nil {
-		if migrated, migrateErr := s.migrateReadingAudioDataURLs(existing); migrateErr == nil {
-			existing = migrated
-		} else {
-			log.Printf("reading audio data migration failed material_id=%s err=%v", materialID, migrateErr)
-		}
+	if existing, err := s.store.GetReadingMaterial(material.ID, material.UserID); err == nil {
+		material = existing
+	} else if existing, fallbackErr := s.store.GetReadingMaterial(material.ID, ""); fallbackErr == nil {
+		material = existing
 	}
-	audioURLs := make([]string, 0, len(chunks))
-	if existingErr == nil && len(existing.AudioURLs) > 0 {
-		audioURLs = append(audioURLs, existing.AudioURLs...)
-		if len(audioURLs) > len(chunks) {
-			audioURLs = audioURLs[:len(chunks)]
-		}
+	if migrated, err := s.migrateReadingAudioDataURLs(material); err == nil {
+		material = migrated
+	} else {
+		log.Printf("reading audio data migration failed material_id=%s err=%v", material.ID, err)
+	}
+	shouldReviewForProduction := strings.EqualFold(strings.TrimSpace(material.ProductionApproval.Status), contentquality.ApprovalPending)
+	chunks := splitTextChunks(material.Passage, 420)
+	audioURLs := append(make([]string, 0, len(chunks)), material.AudioURLs...)
+	if len(audioURLs) > len(chunks) {
+		audioURLs = audioURLs[:len(chunks)]
 	}
 	if len(chunks) > 0 && len(audioURLs) >= len(chunks) {
-		if err := s.updateReadingMaterial(materialID, "", func(m *domain.ReadingMaterial) {
+		if err := s.updateReadingMaterial(material.ID, material.UserID, func(m *domain.ReadingMaterial) {
 			m.AudioStatus = "READY"
-			m.AudioURLs = audioURLs
+			m.Status = "READY"
+			m.GenerationProgress = 100
+			m.GenerationMessage = "生成完成"
+			m.GenerationNote = trimReadingAudioProgressNote(m.GenerationNote)
+			m.AudioURLs = append([]string(nil), audioURLs...)
 			m.AudioURL = audioURLs[0]
 		}); err != nil {
-			log.Printf("reading audio resume ready persist failed material_id=%s err=%v", materialID, err)
+			log.Printf("reading audio resume ready persist failed material_id=%s err=%v", material.ID, err)
+		}
+		if shouldReviewForProduction {
+			s.reviewReadingForProduction(ctx, material.ID, material.UserID)
 		}
 		return
 	}
 	for index := len(audioURLs); index < len(chunks); index++ {
 		chunk := chunks[index]
-		audioURL, err := s.synthesizeAudio(context.Background(), chunk, language, "", "reading", materialID)
+		progress := 65 + ((index * 30) / max(1, len(chunks)))
+		_ = s.updateReadingProgress(material.ID, material.UserID, "GENERATING", progress, fmt.Sprintf("正在合成音频 %d/%d", index+1, len(chunks)))
+		audioURL, err := s.synthesizeWithTTSLimit(ctx, chunk, material.Language, "")
 		if err != nil || strings.TrimSpace(audioURL) == "" {
-			updateErr := s.updateReadingMaterial(materialID, "", func(m *domain.ReadingMaterial) {
-				m.AudioURLs = audioURLs
+			updateErr := s.updateReadingMaterial(material.ID, material.UserID, func(m *domain.ReadingMaterial) {
+				m.AudioURLs = append([]string(nil), audioURLs...)
 				if len(audioURLs) > 0 {
 					m.AudioURL = audioURLs[0]
 					m.AudioStatus = "PENDING"
 				} else {
 					m.AudioStatus = "FAILED"
 				}
+				m.Status = "READY"
+				m.GenerationProgress = 100
+				m.GenerationMessage = "文本已生成，音频合成失败"
 				if err != nil {
 					m.GenerationNote = strings.TrimSpace(m.GenerationNote + fmt.Sprintf(" | audio chunk %d/%d error: %s", index+1, len(chunks), err.Error()))
 				} else {
@@ -1735,13 +3404,13 @@ func (s *Service) generateReadingAudio(materialID string, text string, language 
 				}
 			})
 			if updateErr != nil {
-				log.Printf("reading audio failure state persist failed material_id=%s err=%v", materialID, updateErr)
+				log.Printf("reading audio failure state persist failed material_id=%s err=%v", material.ID, updateErr)
 			}
 			return
 		}
 		audioURLs = append(audioURLs, strings.TrimSpace(audioURL))
 		latestIndex := index
-		if persistErr := s.updateReadingMaterial(materialID, "", func(m *domain.ReadingMaterial) {
+		if persistErr := s.updateReadingMaterial(material.ID, material.UserID, func(m *domain.ReadingMaterial) {
 			m.AudioURLs = append([]string(nil), audioURLs...)
 			m.AudioURL = audioURLs[0]
 			if len(audioURLs) >= len(chunks) {
@@ -1754,54 +3423,70 @@ func (s *Service) generateReadingAudio(materialID string, text string, language 
 				m.GenerationNote = strings.TrimSpace(m.GenerationNote + fmt.Sprintf(" | audio chunk %d/%d ready", latestIndex+1, len(chunks)))
 			}
 		}); persistErr != nil {
-			log.Printf("reading audio progress persist failed material_id=%s chunk=%d/%d err=%v", materialID, latestIndex+1, len(chunks), persistErr)
+			log.Printf("reading audio progress persist failed material_id=%s chunk=%d/%d err=%v", material.ID, latestIndex+1, len(chunks), persistErr)
 		}
 	}
 
-	if err := s.updateReadingMaterial(materialID, "", func(m *domain.ReadingMaterial) {
+	if err := s.updateReadingMaterial(material.ID, material.UserID, func(m *domain.ReadingMaterial) {
 		m.AudioStatus = "READY"
-		m.AudioURLs = audioURLs
+		m.Status = "READY"
+		m.GenerationProgress = 100
+		m.GenerationMessage = "生成完成"
+		m.GenerationNote = trimReadingAudioProgressNote(m.GenerationNote)
+		m.AudioURLs = append([]string(nil), audioURLs...)
 		if len(audioURLs) > 0 {
 			m.AudioURL = audioURLs[0]
 		}
 	}); err != nil {
-		log.Printf("reading audio ready state persist failed material_id=%s err=%v", materialID, err)
+		log.Printf("reading audio ready state persist failed material_id=%s err=%v", material.ID, err)
+		return
+	}
+	if shouldReviewForProduction {
+		s.reviewReadingForProduction(ctx, material.ID, material.UserID)
 	}
 }
 
-func trimReadingAudioProgressNote(note string) string {
-	parts := strings.Split(note, "|")
-	kept := make([]string, 0, len(parts))
-	for _, part := range parts {
-		piece := strings.TrimSpace(part)
-		if piece == "" {
-			continue
-		}
-		if strings.HasPrefix(piece, "audio chunk ") && strings.HasSuffix(piece, " ready") {
-			continue
-		}
-		kept = append(kept, piece)
-	}
-	return strings.Join(kept, " | ")
-}
-
-func (s *Service) RetryReadingAudio(userID string, materialID string) (domain.ReadingMaterial, error) {
+func (s *Service) reviewReadingForProduction(ctx context.Context, materialID, userID string) {
 	material, err := s.store.GetReadingMaterial(materialID, userID)
 	if err != nil {
-		return domain.ReadingMaterial{}, err
+		log.Printf("reading production review load failed material_id=%s err=%v", materialID, err)
+		return
 	}
-	if strings.TrimSpace(material.Passage) == "" {
-		return domain.ReadingMaterial{}, errors.New("reading material has empty passage")
+	reviewer, reviewErr := productionReviewer[readingProductionReviewer](s.generator)
+	if reviewErr == nil {
+		material.ProductionApproval, reviewErr = reviewer.ReviewReading(ctx, material)
+	} else {
+		hash, _ := contentquality.ReadingContentHash(material)
+		material.ProductionApproval = inconclusiveApproval(contentquality.ReadingRubricVersion, hash, reviewErr.Error())
 	}
-	material.AudioStatus = "PENDING"
-	material.GenerationNote = strings.TrimSpace(material.GenerationNote + " | audio retry queued")
-	saved, err := s.store.SaveReadingMaterial(material)
-	if err != nil {
-		return domain.ReadingMaterial{}, err
+	if reviewErr == nil {
+		reviewErr = ensureReadingProductionApproved(material)
 	}
-	s.cacheReadingMaterial(saved)
-	s.queueReadingAudioGeneration(saved.ID, saved.Passage, saved.Language)
-	return saved, nil
+	if reviewErr != nil {
+		log.Printf("reading production review failed material_id=%s err=%v", materialID, reviewErr)
+		material.Status = "FAILED"
+		material.GenerationProgress = 100
+		material.GenerationMessage = "内容未通过独立质量审核，已隔离且不会用于练习或评分"
+		material.GenerationNote = strings.TrimSpace(material.GenerationNote + " | production review rejected or inconclusive")
+		s.RefundAIConfidence(material.UserID, AICreditActionReadingGeneration, material.ID, aiCreditAmount(AICreditActionReadingGeneration))
+	} else {
+		material.Status = "READY"
+		material.GenerationProgress = 100
+		material.GenerationMessage = "生成完成并通过质量审核"
+	}
+	if _, err = s.store.UpdateReadingMaterialExisting(material); err != nil {
+		log.Printf("reading production review persist failed material_id=%s err=%v", materialID, err)
+		return
+	}
+	s.cacheReadingMaterial(material)
+}
+
+func (s *Service) updateReadingProgress(materialID string, userID string, status string, progress int, message string) error {
+	return s.updateReadingMaterial(materialID, userID, func(material *domain.ReadingMaterial) {
+		material.Status = status
+		material.GenerationProgress = max(0, min(100, progress))
+		material.GenerationMessage = message
+	})
 }
 
 func splitTextChunks(text string, maxLen int) []string {
@@ -1854,6 +3539,11 @@ func splitTextChunks(text string, maxLen int) []string {
 
 func (s *Service) ReadingMaterials(userID string, exam string) ([]domain.ReadingMaterial, error) {
 	exam = strings.TrimSpace(strings.ToUpper(exam))
+	if s.isDemoAccount(userID) {
+		if err := s.ensureDemoLearningFixtures(userID, ""); err != nil {
+			log.Printf("demo learning fixtures unavailable user_id=%s err=%v", userID, err)
+		}
+	}
 	result, err := s.store.ListReadingMaterialsByUser(userID, exam)
 	if err != nil {
 		return nil, err
@@ -1861,7 +3551,12 @@ func (s *Service) ReadingMaterials(userID string, exam string) ([]domain.Reading
 	queued := 0
 	allowListRetry := s.allowReadingListAudioRetry(userID, exam, readingListRetryCooldown)
 	for i := range result {
-		ensureReadingMetadata(&result[i])
+		if approvalErr := ensureReadingProductionApproved(result[i]); approvalErr != nil {
+			if !(s.isDemoAccount(userID) && approvalIsDemoOnly(result[i].ProductionApproval)) {
+				result[i] = redactReadingForQuality(result[i])
+			}
+			continue
+		}
 		if migrated, migrateErr := s.migrateReadingAudioDataURLs(result[i]); migrateErr == nil {
 			result[i] = migrated
 		} else {
@@ -1875,62 +3570,60 @@ func (s *Service) ReadingMaterials(userID string, exam string) ([]domain.Reading
 	return result, nil
 }
 
-func (s *Service) ReadingMaterial(userID string, materialID string) (domain.ReadingMaterial, error) {
-	item, err := s.store.GetReadingMaterial(materialID, userID)
-	if err != nil {
-		if !strings.Contains(strings.ToLower(err.Error()), "not found") {
-			return domain.ReadingMaterial{}, err
-		}
-		item, err = s.store.GetReadingMaterial(materialID, "")
+func (s *Service) migrateReadingAudioDataURLs(material domain.ReadingMaterial) (domain.ReadingMaterial, error) {
+	changed := false
+	if material.AudioURL != "" {
+		materialized, err := s.materializeAudioURL(material.AudioURL, "reading", material.ID)
 		if err != nil {
-			return domain.ReadingMaterial{}, err
+			return material, err
 		}
-		log.Printf("reading material loaded by id fallback material_id=%s user_id=%s", materialID, userID)
-	}
-	ensureReadingMetadata(&item)
-	if migrated, migrateErr := s.migrateReadingAudioDataURLs(item); migrateErr == nil {
-		item = migrated
-	} else {
-		log.Printf("reading detail audio data migration failed material_id=%s err=%v", item.ID, migrateErr)
-	}
-	s.cacheReadingMaterial(item)
-
-	if needsReadingAnalysis(item) {
-		analysis := domain.ReadingAnalysis{}
-		if analyzer, supports := s.generator.(ReadingAnalyzer); supports {
-			aiResult, err := analyzer.AnalyzeReading(context.Background(), item.Exam, item.Topic, item.Passage, item.Vocabulary)
-			if err != nil {
-				log.Printf("reading detail semantic backfill failed, fallback to dictionary mode err=%v", err)
-			} else {
-				analysis = aiResult
-			}
+		if materialized != material.AudioURL {
+			material.AudioURL = materialized
+			changed = true
 		}
-		normalized := normalizeReadingAnalysis(analysis, item.Vocabulary, item.Topic)
-		item.VocabularyItems = normalized.VocabularyItems
-		item.AssociationSentences = normalized.AssociationSentences
-		item.GrammarInsights = normalized.GrammarInsights
-		saved, saveErr := s.store.SaveReadingMaterial(item)
-		if saveErr != nil {
-			return domain.ReadingMaterial{}, saveErr
+	}
+	for i := range material.AudioURLs {
+		materialized, err := s.materializeAudioURL(material.AudioURLs[i], "reading", material.ID)
+		if err != nil {
+			return material, err
 		}
-		s.cacheReadingMaterial(saved)
-		item = saved
+		if materialized != material.AudioURLs[i] {
+			material.AudioURLs[i] = materialized
+			changed = true
+		}
 	}
-	if shouldRetryFallbackReadingAudio(item) {
-		s.queueReadingAudioGenerationWithCooldown(item.ID, item.Passage, item.Language, 0)
+	if !changed {
+		return material, nil
 	}
-	return item, nil
-}
-
-func (s *Service) queueReadingAudioGeneration(materialID string, text string, language string) bool {
-	return s.queueReadingAudioGenerationWithCooldown(materialID, text, language, 0)
+	saved, err := s.store.SaveReadingMaterial(material)
+	if err != nil {
+		return material, err
+	}
+	return saved, nil
 }
 
 func (s *Service) queueReadingAudioGenerationWithCooldown(materialID string, text string, language string, cooldown time.Duration) bool {
 	if !s.startReadingAudioJob(materialID, cooldown) {
 		return false
 	}
-	go s.generateReadingAudio(materialID, text, language)
+	material, err := s.store.GetReadingMaterial(materialID, "")
+	if err != nil {
+		s.finishReadingAudioJob(materialID)
+		return false
+	}
+	if strings.TrimSpace(material.Passage) == "" {
+		material.Passage = text
+	}
+	if strings.TrimSpace(material.Language) == "" {
+		material.Language = language
+	}
+	if !s.tasks.enqueue(func(ctx context.Context) {
+		defer s.finishReadingAudioJob(materialID)
+		s.generateReadingAudioWithContext(ctx, material)
+	}) {
+		s.finishReadingAudioJob(materialID)
+		return false
+	}
 	return true
 }
 
@@ -1963,10 +3656,23 @@ func shouldRetryFallbackReadingAudio(item domain.ReadingMaterial) bool {
 	if !strings.Contains(strings.ToLower(item.GenerationNote), "structured fallback") {
 		return false
 	}
-	if item.AudioStatus == "READY" {
-		return false
+	return item.AudioStatus != "READY"
+}
+
+func trimReadingAudioProgressNote(note string) string {
+	parts := strings.Split(note, "|")
+	kept := make([]string, 0, len(parts))
+	for _, part := range parts {
+		piece := strings.TrimSpace(part)
+		if piece == "" {
+			continue
+		}
+		if strings.HasPrefix(piece, "audio chunk ") && strings.HasSuffix(piece, " ready") {
+			continue
+		}
+		kept = append(kept, piece)
 	}
-	return true
+	return strings.Join(kept, " | ")
 }
 
 func (s *Service) allowReadingListAudioRetry(userID string, exam string, cooldown time.Duration) bool {
@@ -1983,28 +3689,80 @@ func (s *Service) allowReadingListAudioRetry(userID string, exam string, cooldow
 	return true
 }
 
-func ensureReadingMetadata(material *domain.ReadingMaterial) {
-	if material == nil {
-		return
+func (s *Service) ReadingMaterial(userID string, materialID string) (domain.ReadingMaterial, error) {
+	item, err := s.store.GetReadingMaterial(materialID, userID)
+	if err != nil {
+		return domain.ReadingMaterial{}, errors.New("阅读材料不存在或无权访问")
 	}
-	meta := ielts.ReadingMetadataFromTopic(material.Exam, material.Topic, material.Level)
-	if material.Band <= 0 {
-		material.Band = meta.Band
+	if approvalErr := ensureReadingProductionApproved(item); approvalErr != nil {
+		if s.isDemoAccount(userID) && approvalIsDemoOnly(item.ProductionApproval) {
+			return item, nil
+		}
+		return redactReadingForQuality(item), nil
 	}
-	if strings.TrimSpace(material.Stage) == "" {
-		material.Stage = meta.Stage
+	if migrated, migrateErr := s.migrateReadingAudioDataURLs(item); migrateErr == nil {
+		item = migrated
+	} else {
+		log.Printf("reading detail audio data migration failed material_id=%s err=%v", item.ID, migrateErr)
 	}
-	if strings.TrimSpace(material.Section) == "" {
-		material.Section = meta.Section
+	s.cacheReadingMaterial(item)
+	if item.Status == "GENERATING" || item.Status == "FAILED" {
+		return item, nil
 	}
-	if strings.TrimSpace(material.SkillFocus) == "" {
-		material.SkillFocus = meta.SkillFocus
+
+	if needsReadingAnalysis(item) {
+		analysis := domain.ReadingAnalysis{}
+		if analyzer, supports := s.generator.(ReadingAnalyzer); supports {
+			aiResult, err := analyzer.AnalyzeReading(context.Background(), item.Exam, item.Topic, item.Passage, item.Vocabulary)
+			if err != nil {
+				log.Printf("reading detail semantic backfill failed, fallback to dictionary mode err=%v", err)
+			} else {
+				analysis = aiResult
+			}
+		}
+		normalized := normalizeReadingAnalysis(analysis, item.Vocabulary, item.Topic)
+		item.VocabularyItems = normalized.VocabularyItems
+		item.AssociationSentences = normalized.AssociationSentences
+		item.GrammarInsights = normalized.GrammarInsights
+		saved, saveErr := s.store.UpdateReadingMaterialExisting(item)
+		if saveErr != nil {
+			return domain.ReadingMaterial{}, saveErr
+		}
+		s.cacheReadingMaterial(saved)
+		item = saved
 	}
-	if strings.TrimSpace(material.QuestionType) == "" {
-		material.QuestionType = meta.QuestionType
+	if shouldRetryFallbackReadingAudio(item) {
+		s.queueReadingAudioGenerationWithCooldown(item.ID, item.Passage, item.Language, 0)
 	}
-	if strings.TrimSpace(material.ScenarioFamily) == "" {
-		material.ScenarioFamily = meta.ScenarioFamily
+	return item, nil
+}
+
+func (s *Service) DeleteReadingMaterial(userID string, materialID string) error {
+	if strings.TrimSpace(userID) == "" {
+		return errors.New("unauthorized")
+	}
+	material, err := s.store.GetReadingMaterial(materialID, userID)
+	if err != nil {
+		return err
+	}
+	if isActiveGeneratedMaterialStatus(material.Status) {
+		return errors.New("reading material is still being generated")
+	}
+	if err := s.store.DeleteReadingMaterial(userID, materialID); err != nil {
+		return err
+	}
+	s.readingMu.Lock()
+	delete(s.readingMaterials, materialID)
+	s.readingMu.Unlock()
+	return nil
+}
+
+func isActiveGeneratedMaterialStatus(status string) bool {
+	switch strings.ToUpper(strings.TrimSpace(status)) {
+	case "GENERATING", "PROCESSING", "EVALUATING":
+		return true
+	default:
+		return false
 	}
 }
 
@@ -2027,7 +3785,7 @@ func (s *Service) updateReadingMaterial(materialID string, userID string, mutate
 		return err
 	}
 	mutate(&material)
-	saved, err := s.store.SaveReadingMaterial(material)
+	saved, err := s.store.UpdateReadingMaterialExisting(material)
 	if err != nil {
 		return err
 	}
@@ -2085,16 +3843,33 @@ func containsLowQualityTemplate(text string) bool {
 }
 
 func (s *Service) StartRoleplay(userID string, theaterID string, userRole string) (domain.RoleplaySession, error) {
+	if s.isDemoAccount(userID) {
+		return s.startDemoRoleplay(userID, theaterID, userRole)
+	}
+	if err := s.rejectDemoAccountAI(userID); err != nil {
+		return domain.RoleplaySession{}, err
+	}
 	theater, err := s.store.GetTheater(theaterID)
 	if err != nil {
 		return domain.RoleplaySession{}, err
 	}
+	if theater.UserID != userID {
+		return domain.RoleplaySession{}, errors.New("剧场不存在或无权访问")
+	}
 	if err = ensureTheaterReady(theater); err != nil {
 		return domain.RoleplaySession{}, err
+	}
+	if err = ensureTheaterProductionApproved(theater); err != nil {
+		return domain.RoleplaySession{}, productionGateError("剧场", err)
 	}
 	if !strings.EqualFold(strings.TrimSpace(theater.Mode), "ROLEPLAY") {
 		return domain.RoleplaySession{}, errors.New("当前剧场不是角色扮演模式")
 	}
+	release, err := s.reserveAIRequest(userID)
+	if err != nil {
+		return domain.RoleplaySession{}, err
+	}
+	defer release()
 	session := domain.RoleplaySession{
 		ID:         uuid.NewString(),
 		UserID:     userID,
@@ -2105,6 +3880,10 @@ func (s *Service) StartRoleplay(userID string, theaterID string, userRole string
 		Transcript: []domain.Dialogue{},
 		CreatedAt:  time.Now(),
 		UpdatedAt:  time.Now(),
+	}
+	creditSource := session.ID + ":opening"
+	if err = s.ConsumeAIConfidence(userID, AICreditActionRoleplayTurn, creditSource, aiCreditAmount(AICreditActionRoleplayTurn)); err != nil {
+		return domain.RoleplaySession{}, err
 	}
 
 	opening := "你好，我们开始角色扮演。请先用一句话介绍你的立场。"
@@ -2128,7 +3907,13 @@ func (s *Service) StartRoleplay(userID string, theaterID string, userRole string
 		AudioURL:   "",
 		Timestamp:  0,
 	})
-	return s.store.CreateRoleplaySession(session)
+	saved, err := s.store.CreateRoleplaySession(session)
+	if err != nil {
+		s.RefundAIConfidence(userID, AICreditActionRoleplayTurn, creditSource, aiCreditAmount(AICreditActionRoleplayTurn))
+	} else {
+		s.trackFeature("ROLEPLAY_SESSION_STARTED")
+	}
+	return saved, err
 }
 
 func (s *Service) GetRoleplaySession(userID string, sessionID string) (domain.RoleplaySession, error) {
@@ -2136,6 +3921,110 @@ func (s *Service) GetRoleplaySession(userID string, sessionID string) (domain.Ro
 }
 
 func (s *Service) SubmitRoleplayReply(userID string, sessionID string, text string) (domain.RoleplaySession, error) {
+	if s.isDemoAccount(userID) {
+		return s.submitDemoRoleplayReply(userID, sessionID, text)
+	}
+	if err := s.rejectDemoAccountAI(userID); err != nil {
+		return domain.RoleplaySession{}, err
+	}
+	release, err := s.reserveAIRequest(userID)
+	if err != nil {
+		return domain.RoleplaySession{}, err
+	}
+	defer release()
+	return s.submitRoleplayReplyWithContext(context.Background(), userID, sessionID, text, false, true)
+}
+
+func (s *Service) SubmitRoleplayAudio(userID string, sessionID string, audioDataURL string, language string) (domain.RoleplaySession, error) {
+	if s.isDemoAccount(userID) {
+		if len(audioDataURL) > 14*1024*1024 || !strings.HasPrefix(strings.TrimSpace(audioDataURL), "data:audio/") {
+			return domain.RoleplaySession{}, errors.New("音频格式无效，请重新录音后再试。")
+		}
+		return s.submitDemoRoleplayAudio(userID, sessionID, language)
+	}
+	if err := s.rejectDemoAccountAI(userID); err != nil {
+		return domain.RoleplaySession{}, err
+	}
+	if s.asr == nil {
+		return domain.RoleplaySession{}, errors.New("asr is unavailable: configure ASR first")
+	}
+	if len(audioDataURL) > 14*1024*1024 || !strings.HasPrefix(strings.TrimSpace(audioDataURL), "data:audio/") {
+		return domain.RoleplaySession{}, errors.New("invalid audio input")
+	}
+	session, err := s.store.GetRoleplaySession(sessionID, userID)
+	if err != nil {
+		return domain.RoleplaySession{}, err
+	}
+	if !strings.EqualFold(session.Status, "active") {
+		return domain.RoleplaySession{}, errors.New("roleplay is processing or has ended")
+	}
+	release, err := s.reserveAIRequest(userID)
+	if err != nil {
+		return domain.RoleplaySession{}, err
+	}
+	creditSource := fmt.Sprintf("%s:%d", sessionID, session.TurnIndex+1)
+	if err = s.ConsumeAIConfidence(userID, AICreditActionRoleplayTurn, creditSource, aiCreditAmount(AICreditActionRoleplayTurn)); err != nil {
+		release()
+		return domain.RoleplaySession{}, err
+	}
+	session.Status = "PROCESSING"
+	session.ProcessingMessage = "正在识别语音"
+	saved, err := s.store.UpdateRoleplaySession(session)
+	if err != nil {
+		release()
+		s.RefundAIConfidence(userID, AICreditActionRoleplayTurn, creditSource, aiCreditAmount(AICreditActionRoleplayTurn))
+		return domain.RoleplaySession{}, err
+	}
+	if !s.tasks.enqueue(func(ctx context.Context) {
+		defer release()
+		s.processRoleplayAudio(ctx, userID, sessionID, audioDataURL, language, creditSource)
+	}) {
+		release()
+		s.RefundAIConfidence(userID, AICreditActionRoleplayTurn, creditSource, aiCreditAmount(AICreditActionRoleplayTurn))
+		session.Status = "active"
+		session.ProcessingMessage = ""
+		_, _ = s.store.UpdateRoleplaySession(session)
+		return domain.RoleplaySession{}, errors.New("voice practice queue is full")
+	}
+	s.trackFeature("ROLEPLAY_AUDIO_TURN_REQUESTED")
+	return saved, nil
+}
+
+func (s *Service) processRoleplayAudio(ctx context.Context, userID, sessionID, audioDataURL, language, creditSource string) {
+	transcript, err := s.asr.Transcribe(ctx, audioDataURL, language)
+	if err != nil {
+		s.RefundAIConfidence(userID, AICreditActionRoleplayTurn, creditSource, aiCreditAmount(AICreditActionRoleplayTurn))
+		s.markRoleplayProcessingFailure(userID, sessionID, "语音识别失败，请检查音频格式或 ASR 配置")
+		return
+	}
+	session, err := s.store.GetRoleplaySession(sessionID, userID)
+	if err != nil {
+		return
+	}
+	session.ProcessingMessage = "识别完成，AI 正在组织回复"
+	_, _ = s.store.UpdateRoleplaySession(session)
+	updated, err := s.submitRoleplayReplyWithContext(ctx, userID, sessionID, transcript.Text, true, false)
+	if err != nil {
+		s.RefundAIConfidence(userID, AICreditActionRoleplayTurn, creditSource, aiCreditAmount(AICreditActionRoleplayTurn))
+		s.markRoleplayProcessingFailure(userID, sessionID, "生成回复失败，请稍后重试")
+		return
+	}
+	updated.Status = "active"
+	updated.ProcessingMessage = ""
+	_, _ = s.store.UpdateRoleplaySession(updated)
+}
+
+func (s *Service) markRoleplayProcessingFailure(userID, sessionID, message string) {
+	session, err := s.store.GetRoleplaySession(sessionID, userID)
+	if err != nil {
+		return
+	}
+	session.Status = "active"
+	session.ProcessingMessage = message
+	_, _ = s.store.UpdateRoleplaySession(session)
+}
+
+func (s *Service) submitRoleplayReplyWithContext(ctx context.Context, userID string, sessionID string, text string, synthesize bool, consumeCredit bool) (domain.RoleplaySession, error) {
 	session, err := s.store.GetRoleplaySession(sessionID, userID)
 	if err != nil {
 		return domain.RoleplaySession{}, err
@@ -2148,6 +4037,12 @@ func (s *Service) SubmitRoleplayReply(userID string, sessionID string, text stri
 	if cleanText == "" {
 		return domain.RoleplaySession{}, errors.New("回复内容不能为空")
 	}
+	creditSource := fmt.Sprintf("%s:%d", sessionID, session.TurnIndex+1)
+	if consumeCredit {
+		if err = s.ConsumeAIConfidence(userID, AICreditActionRoleplayTurn, creditSource, aiCreditAmount(AICreditActionRoleplayTurn)); err != nil {
+			return domain.RoleplaySession{}, err
+		}
+	}
 
 	session.TurnIndex++
 	session.Transcript = append(session.Transcript, domain.Dialogue{
@@ -2159,7 +4054,7 @@ func (s *Service) SubmitRoleplayReply(userID string, sessionID string, text stri
 
 	eval := fallbackRoleplayTurn(theater.Language, cleanText)
 	if engine, ok := any(s.generator).(roleplayEngine); ok {
-		if generated, e := engine.RoleplayTurn(context.Background(), theater, session.UserRole, session.Transcript, cleanText); e == nil {
+		if generated, e := engine.RoleplayTurn(ctx, theater, session.UserRole, session.Transcript, cleanText); e == nil {
 			eval = generated
 		}
 	}
@@ -2167,15 +4062,34 @@ func (s *Service) SubmitRoleplayReply(userID string, sessionID string, text stri
 		session.CurrentScore = ((session.CurrentScore * (session.TurnIndex - 1)) + eval.Total) / session.TurnIndex
 	}
 	coach := buildTurnFeedbackText(theater.Language, eval)
-	session.Transcript = append(session.Transcript, domain.Dialogue{
+	assistant := domain.Dialogue{
 		Speaker:    "AI-Role",
 		Text:       coach,
 		ZhSubtitle: eval.AssistantZhSub,
 		AudioURL:   "",
 		Timestamp:  float64(session.TurnIndex) + 0.3,
-	})
+	}
+	if synthesize && s.tts != nil {
+		if audioURL, synthErr := s.synthesizeWithTTSLimit(ctx, eval.AssistantReply, theater.Language, ""); synthErr == nil {
+			assistant.AudioURL = audioURL
+		}
+	}
+	session.Transcript = append(session.Transcript, assistant)
 	session.UpdatedAt = time.Now()
-	return s.store.UpdateRoleplaySession(session)
+	saved, err := s.store.UpdateRoleplaySession(session)
+	if err != nil && consumeCredit {
+		s.RefundAIConfidence(userID, AICreditActionRoleplayTurn, creditSource, aiCreditAmount(AICreditActionRoleplayTurn))
+	} else {
+		_, _ = s.awardLearningXP(userID, "SPEAKING_TURN", creditSource, eval.Total)
+		if err == nil {
+			if synthesize {
+				s.trackFeature("ROLEPLAY_AUDIO_TURN_COMPLETED")
+			} else {
+				s.trackFeature("ROLEPLAY_TEXT_TURN_COMPLETED")
+			}
+		}
+	}
+	return saved, err
 }
 
 func ensureTheaterReady(theater domain.Theater) error {
@@ -2194,12 +4108,18 @@ func (s *Service) EndRoleplay(userID string, sessionID string) (domain.RoleplayS
 	if err != nil {
 		return domain.RoleplaySession{}, err
 	}
+	if strings.EqualFold(session.Status, "completed") {
+		return session, nil
+	}
 	session.Status = "completed"
 	th, terr := s.store.GetTheater(session.TheaterID)
 	if terr != nil {
 		return domain.RoleplaySession{}, terr
 	}
-	if engine, ok := any(s.generator).(roleplayEngine); ok {
+	if s.isDemoAccount(userID) {
+		session.FinalFeedback = fallbackRoleplaySummary(th.Language, session.CurrentScore)
+		session.ProcessingMessage = "演示模式：总结来自预置规则，不调用模型。"
+	} else if engine, ok := any(s.generator).(roleplayEngine); ok {
 		if summary, e := engine.RoleplaySummary(context.Background(), th, session.Transcript, session.CurrentScore); e == nil && strings.TrimSpace(summary) != "" {
 			session.FinalFeedback = summary
 		}
@@ -2208,8 +4128,7 @@ func (s *Service) EndRoleplay(userID string, sessionID string) (domain.RoleplayS
 		session.FinalFeedback = fallbackRoleplaySummary(th.Language, session.CurrentScore)
 	}
 	session.UpdatedAt = time.Now()
-	xp := 20 + session.CurrentScore/5
-	if err = s.store.AddUserXP(userID, xp); err != nil {
+	if _, err = s.awardLearningXP(userID, "ROLEPLAY_COMPLETE", sessionID, session.CurrentScore); err != nil {
 		return domain.RoleplaySession{}, err
 	}
 	return s.store.UpdateRoleplaySession(session)

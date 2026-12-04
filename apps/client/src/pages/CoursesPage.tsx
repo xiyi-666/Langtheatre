@@ -4,7 +4,9 @@ import { motion } from "framer-motion";
 import { Compass, Route, Scale, Sparkles } from "lucide-react";
 import { courses } from "../api";
 import { useAppStore } from "../store";
-import { calculateStageProgress } from "../xp";
+import { calculateLearningProgress, calculateStageProgress } from "../xp";
+import { AdSlot } from "../components/AdSlot";
+import { isDemoUser } from "../demoExperience";
 
 const stageModules = {
   CANTONESE: [
@@ -79,10 +81,15 @@ export function CoursesPage() {
   const setCourses = useAppStore((s) => s.setCourses);
   const navigate = useNavigate();
   const totalXP = user?.totalXP ?? 0;
+  const demoUser = isDemoUser(user);
 
   const stageProgress = useMemo(
     () => calculateStageProgress(totalXP, stageModules[language].length),
     [language, totalXP]
+  );
+  const learningProgress = useMemo(
+    () => calculateLearningProgress(totalXP),
+    [totalXP]
   );
 
   const learningStats = useMemo(() => {
@@ -127,14 +134,14 @@ export function CoursesPage() {
 
             <div className="course-xp-panel">
               <div className="course-xp-headline">
-                <strong>Lv.{stageProgress.stageIndex + 1}</strong>
-                <small>总经验 {stageProgress.totalXP}</small>
+                <strong>Lv.{learningProgress.level}</strong>
+                <small>{learningProgress.rankLabel} · 总经验 {stageProgress.totalXP}</small>
               </div>
               <div className="course-progress-duo" aria-hidden>
                 <div>
                   <span>当前等级进度</span>
                   <div className="mini-progress">
-                    <motion.span initial={{ width: 0 }} animate={{ width: `${stageProgress.currentPercent}%` }} transition={{ duration: 0.7, ease: "easeOut" }} />
+                    <motion.span initial={{ width: 0 }} animate={{ width: `${learningProgress.levelProgress}%` }} transition={{ duration: 0.7, ease: "easeOut" }} />
                   </div>
                 </div>
                 <div>
@@ -145,8 +152,8 @@ export function CoursesPage() {
                 </div>
               </div>
               <div className="course-xp-foot">
-                <small>当前阶段：{stageProgress.currentPercent}%</small>
-                <small>{stageProgress.stageIndex < stageModules[language].length - 1 ? `距下一阶段 ${stageProgress.nextLevelRemaining} XP` : "已达最高阶段"}</small>
+                <small>Lv.{learningProgress.level}：{learningProgress.levelProgress}%</small>
+                <small>{learningProgress.level < 999 ? `距下一等级 ${Math.max(0, learningProgress.xpToNextLevel - learningProgress.xpIntoLevel)} XP` : "已达最高等级"}</small>
               </div>
             </div>
           </div>
@@ -158,13 +165,13 @@ export function CoursesPage() {
 
         <div className="route-grid" style={{ marginBottom: 12 }}>
           {stageModules[language].map((stage, stageIndex) => {
-            const unlocked = stageIndex <= stageProgress.stageIndex;
-            const progress = stageIndex < stageProgress.stageIndex ? 100 : stageIndex === stageProgress.stageIndex ? stageProgress.currentPercent : 0;
+            const unlocked = demoUser || stageIndex <= stageProgress.stageIndex;
+            const progress = demoUser ? 100 : stageIndex < stageProgress.stageIndex ? 100 : stageIndex === stageProgress.stageIndex ? stageProgress.currentPercent : 0;
             return (
               <article key={stage.stage} className="route-point" style={unlocked ? undefined : { opacity: 0.55 }}>
                 <div className="row" style={{ justifyContent: "space-between", marginBottom: 4 }}>
                   <strong>{stage.stage}</strong>
-                  <small>{unlocked ? `${progress}%` : "未解锁"}</small>
+                  <small>{demoUser ? "演示可体验" : unlocked ? `${progress}%` : "未解锁"}</small>
                 </div>
                 <div className="mini-progress" aria-hidden>
                   <span style={{ width: `${progress}%` }} />
@@ -176,7 +183,7 @@ export function CoursesPage() {
                       type="button"
                       className="tag-chip"
                       disabled={!unlocked}
-                      onClick={() => navigate(`/generate?language=${language}&topic=${encodeURIComponent(module)}`)}
+                      onClick={() => navigate(`/generate?language=${language}&stage=${stageIndex}&topic=${encodeURIComponent(module)}`)}
                     >
                       {module}
                     </button>
@@ -198,8 +205,9 @@ export function CoursesPage() {
         </div>
 
         <article className="stage-banner course-metrics-banner" style={{ marginBottom: 12 }}>
-          <strong>统一 XP 说明</strong>
+          <strong>{demoUser ? "演示模式 · 学习权限已开放" : "统一 XP 说明"}</strong>
           <p style={{ margin: "6px 0 0" }}>课程阶段解锁与个人中心总 XP 共用同一套规则。下方统计仅用于学习反馈，不会额外生成第二套经验。</p>
+          {demoUser ? <p>所有课程阶段均可直接体验预置内容，不调用 AI，不消耗点数。</p> : null}
           <div className="course-metrics-grid">
             <div className="course-metric-card">
               <small>课程完成</small>
@@ -223,14 +231,16 @@ export function CoursesPage() {
               </div>
             </div>
             <div className="course-metric-card emphasis">
-              <small>统一 XP 阶段</small>
-              <strong>Lv.{stageProgress.stageIndex + 1}</strong>
+              <small>成长等级</small>
+              <strong>Lv.{learningProgress.level}</strong>
               <div className="mini-progress" aria-hidden>
-                <motion.span initial={{ width: 0 }} animate={{ width: `${stageProgress.currentPercent}%` }} transition={{ duration: 0.9, ease: "easeOut" }} />
+                <motion.span initial={{ width: 0 }} animate={{ width: `${learningProgress.levelProgress}%` }} transition={{ duration: 0.9, ease: "easeOut" }} />
               </div>
             </div>
           </div>
         </article>
+
+        <AdSlot placement="COURSES" />
 
         <div className="row">
           <button onClick={() => navigate("/generate")}>去生成剧场</button>

@@ -15,7 +15,7 @@ import {
   TimerReset
 } from "lucide-react";
 import { getSharedTheater, getTheater, toggleFavorite } from "../api";
-import { playClip } from "../audio";
+import { playClip, preloadClip, speakText } from "../audio";
 import { useAppStore } from "../store";
 
 const THEATER_STATUS_POLL_MS = 1500;
@@ -26,7 +26,7 @@ export function TheaterPage() {
   const [activeIndex, setActiveIndex] = useState(0);
   const [loading, setLoading] = useState(false);
   const [autoPlay, setAutoPlay] = useState(false);
-  const [playbackRate, setPlaybackRate] = useState<0.8 | 1 | 1.2>(1);
+  const [playbackRate, setPlaybackRate] = useState<0.8 | 1 | 1.2 | 1.5 | 2>(1);
   const [loopCurrent, setLoopCurrent] = useState(false);
   const [showSubtitle, setShowSubtitle] = useState(true);
   const [showZhSubtitle, setShowZhSubtitle] = useState(false);
@@ -194,8 +194,12 @@ export function TheaterPage() {
       setLoading(true);
       try {
         if (!target.audioUrl || target.audioUrl.trim() === "") {
-          showHint("音频生成中");
-          return false;
+          if (theater?.language === "ENGLISH") {
+            await speakText(target.text, playbackRate, "en-US");
+            return true;
+          }
+          await speakText(target.text, playbackRate, theater?.language === "CANTONESE" ? "zh-HK" : "en-US");
+          return true;
         }
         await playClip(target.audioUrl, playbackRate);
         return true;
@@ -208,6 +212,14 @@ export function TheaterPage() {
     },
     [playbackRate, theater]
   );
+
+  useEffect(() => {
+    if (!theater || theater.dialogues.length === 0) return;
+    for (let index = activeIndex; index <= Math.min(activeIndex + 1, theater.dialogues.length - 1); index += 1) {
+      const audioUrl = theater.dialogues[index]?.audioUrl;
+      if (audioUrl) preloadClip(audioUrl);
+    }
+  }, [activeIndex, theater]);
 
   async function handlePlayCurrent() {
     const played = await playDialogue(activeIndex);
@@ -320,7 +332,11 @@ export function TheaterPage() {
       <main className="page-center">
         <section className="card" style={{ maxWidth: 560 }}>
           <h2 style={{ marginBottom: 8 }}>剧场生成中</h2>
-          <p style={{ margin: 0 }}>文字内容已经准备完成，正在等待语音合成。完成后当前页面会自动刷新。</p>
+			  <p style={{ margin: 0 }}>{theater.generationMessage || "正在准备剧场内容。完成后当前页面会自动刷新。"}</p>
+			  <div className="task-progress" style={{ marginTop: 16 }}>
+				<div className="task-progress-head"><span>剧场生成进度</span><strong>{theater.generationProgress ?? 0}%</strong></div>
+				<div className="progress-bar"><div className="progress-value" style={{ width: `${Math.max(4, theater.generationProgress ?? 0)}%` }} /></div>
+			  </div>
         </section>
       </main>
     );
@@ -488,6 +504,20 @@ export function TheaterPage() {
               onClick={() => setPlaybackRate(1.2)}
             >
               <TimerReset size={14} /> 1.2x
+            </button>
+            <button
+              type="button"
+              className={playbackRate === 1.5 ? "control-chip active" : "control-chip"}
+              onClick={() => setPlaybackRate(1.5)}
+            >
+              <TimerReset size={14} /> 1.5x
+            </button>
+            <button
+              type="button"
+              className={playbackRate === 2 ? "control-chip active" : "control-chip"}
+              onClick={() => setPlaybackRate(2)}
+            >
+              <TimerReset size={14} /> 2.0x
             </button>
           </div>
           {gestureHint ? <p className="gesture-hint">{gestureHint}</p> : null}
