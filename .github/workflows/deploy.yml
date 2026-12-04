@@ -19,14 +19,9 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-<<<<<<< HEAD
-  build-and-push-images:
-    runs-on: craci
-=======
   quality-gate:
-    runs-on: ubuntu-latest
+    runs-on: craci
     timeout-minutes: 15
->>>>>>> origin/main
     permissions:
       contents: read
     steps:
@@ -82,7 +77,7 @@ jobs:
           run_checked server-build go build -v -p=1 -mod=mod -trimpath -o /tmp/linguaquest-api ./cmd/server
 
   build-and-push-images:
-    runs-on: ubuntu-latest
+    runs-on: craci
     needs: [quality-gate]
     permissions:
       contents: read

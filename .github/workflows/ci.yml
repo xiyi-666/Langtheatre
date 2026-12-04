@@ -10,15 +10,11 @@ on:
 
 jobs:
   client:
-<<<<<<< HEAD
     runs-on: craci
-=======
-    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         edition: [commercial, open-source, mini-program]
->>>>>>> origin/main
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
